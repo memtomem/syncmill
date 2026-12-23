@@ -154,7 +154,7 @@ anything about a strategy.
 
 `--ambient-home` runs the agents on the home the sweep was started from. The
 wrapper that launches each agent restores exactly `HOME`, `XDG_CONFIG_HOME` and
-`XDG_STATE_HOME` (unsetting the last two if you have none) and nothing else.
+`XDG_STATE_HOME` (unsetting the last two if you have none, or an empty one) and nothing else.
 The three must be absolute paths, since each agent starts in its own worktree.
 syncmill itself keeps the scratch home in both modes, so its memtomem
 configuration, its state and its own git commands do not read yours.

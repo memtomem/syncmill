@@ -1832,7 +1832,8 @@ def test_an_agent_runs_on_the_home_its_mode_names(bench, tmp_path, monkeypatch, 
         monkeypatch.setenv("XDG_CONFIG_HOME", str(ambient / "cfg"))
         monkeypatch.setenv("XDG_STATE_HOME", str(ambient / "st"))
     else:
-        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        # Empty and absent are the same to an agent, so both are unset.
+        monkeypatch.setenv("XDG_CONFIG_HOME", "")
         monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     claude, seen = _home_recorder(tmp_path, "claude")
     codex, _ = _home_recorder(tmp_path, "codex")
@@ -1947,6 +1948,8 @@ def test_an_ambient_sweep_that_cannot_apply_its_mode_claims_no_file(
     launched = _counting_cells(bench, monkeypatch, [task])
     out = tmp_path / "results.jsonl"
     agents = {"claude": "/opt/claude"}
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
 
     with pytest.raises(SystemExit, match="resolved no agents"):
         bench.bench(["solo"], 1, out, dry_run=False, ambient_home=True)
@@ -1987,6 +1990,9 @@ def test_a_results_file_belongs_to_one_agent_home(bench, tmp_path, monkeypatch, 
     launched = _counting_cells(bench, monkeypatch, [task])
     out = tmp_path / "results.jsonl"
     agents = {"claude": "/opt/claude"}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     bench.bench(["solo"], 1, out, dry_run=False, agents=agents, ambient_home=first)
     before = out.read_text(encoding="utf-8")
     launched.clear()

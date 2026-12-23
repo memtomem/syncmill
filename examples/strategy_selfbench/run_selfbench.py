@@ -484,7 +484,9 @@ def ambient_agent_home() -> list[str]:
                 f"--ambient-home needs an absolute {name}; {value!r} would be "
                 "resolved inside each agent's worktree"
             )
-        if value is None:
+        # An empty XDG value means the same as none, and unsetting it keeps
+        # "absolute or absent" true of everything an agent is handed.
+        if not value:
             lines.append(f"unset {name}")
         else:
             lines.append(f"{name}={shlex.quote(value)}; export {name}")
