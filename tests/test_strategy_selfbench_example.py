@@ -16,6 +16,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1780,6 +1781,246 @@ def test_an_agent_calling_another_by_name_reaches_the_real_one(bench, tmp_path):
     assert [agent for agent, _ in dispatched] == ["claude"]
 
 
+_HOME_VARS = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
+
+
+def _home_recorder(tmp_path: Path, name: str, where: str = "real") -> tuple[str, Path]:
+    """An agent that appends its pid and the three home variables to one file."""
+    seen = tmp_path / "seen.jsonl"
+    real = _real_agent(tmp_path, name, f"""
+        import json, os
+        row = dict(agent={name!r}, pid=os.getpid())
+        for key in {_HOME_VARS!r}:
+            row[key] = os.environ.get(key)
+        with open({str(seen)!r}, "a") as fh:
+            fh.write(json.dumps(row) + "\\n")
+    """, where=where)
+    return real, seen
+
+
+def _scratch_home(state: Path) -> dict:
+    """The three variables as `cell_env` hands them to syncmill."""
+    home = state / "home"
+    return {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".state")}
+
+
+def _seen(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_an_isolated_wrapper_is_the_one_written_before_the_flag(bench, tmp_path):
+    state = tmp_path / "state"
+    shim_dir = bench.write_shims(state, {"claude": "/opt/claude"})
+    argv = [sys.executable, "-I", str(shim_dir / "_shim.py"), "claude", "/opt/claude",
+            str(state / "receipts.jsonl"), str(shim_dir)]
+    assert (shim_dir / "claude").read_text(encoding="utf-8") == (
+        f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n')
+
+
+@pytest.mark.parametrize("mode", ["isolated", "ambient", "ambient-without-xdg"])
+def test_an_agent_runs_on_the_home_its_mode_names(bench, tmp_path, monkeypatch, mode):
+    """Every launch from one cell, not only the first, and one receipt each.
+
+    The home has a space and a quote in it: the value is written into a shell
+    script, and an unquoted one would run the agent somewhere else.
+    """
+    ambient = tmp_path / "it's the real home"
+    ambient.mkdir()
+    monkeypatch.setenv("HOME", str(ambient))
+    if mode == "ambient":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(ambient / "cfg"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(ambient / "st"))
+    else:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    claude, seen = _home_recorder(tmp_path, "claude")
+    codex, _ = _home_recorder(tmp_path, "codex")
+    state = tmp_path / "state"
+    agent_home = None if mode == "isolated" else bench.ambient_agent_home()
+    shim_dir = bench.write_shims(state, {"claude": claude, "codex": codex}, agent_home)
+    scratch = _scratch_home(state)
+    env = {**os.environ, **scratch,
+           "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    launches = []
+    for binary in ("claude", "claude", "codex"):
+        proc = subprocess.Popen([binary], env=env)
+        assert proc.wait(timeout=30) == 0
+        launches.append((binary, proc.pid))
+
+    expected = {
+        "isolated": scratch,
+        "ambient": {"HOME": str(ambient), "XDG_CONFIG_HOME": str(ambient / "cfg"),
+                    "XDG_STATE_HOME": str(ambient / "st")},
+        "ambient-without-xdg": {"HOME": str(ambient), "XDG_CONFIG_HOME": None,
+                                "XDG_STATE_HOME": None},
+    }[mode]
+    rows = _seen(seen)
+    assert [{k: row[k] for k in _HOME_VARS} for row in rows] == [expected] * 3
+    assert [(row["agent"], row["pid"]) for row in rows] == launches
+    assert bench.read_receipts(state / "receipts.jsonl") == (launches, 0, False)
+
+
+def test_a_nested_agent_keeps_the_ambient_home_and_leaves_no_receipt(
+    bench, tmp_path, monkeypatch,
+):
+    ambient = tmp_path / "real-home"
+    ambient.mkdir()
+    monkeypatch.setenv("HOME", str(ambient))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    inner, seen = _home_recorder(tmp_path, "codex", where="inner")
+    outer = _real_agent(tmp_path, "claude", """
+        import subprocess, sys
+        sys.exit(subprocess.run(["codex"]).returncode)
+    """)
+    state = tmp_path / "state"
+    shim_dir = bench.write_shims(state, {"claude": outer, "codex": inner},
+                                 bench.ambient_agent_home())
+    env = {**os.environ, **_scratch_home(state), "PATH": os.pathsep.join(
+        [str(shim_dir), str(Path(inner).parent), os.environ["PATH"]])}
+    assert subprocess.run(["claude"], env=env, timeout=30).returncode == 0
+
+    [row] = _seen(seen)
+    assert {k: row[k] for k in _HOME_VARS} == {
+        "HOME": str(ambient), "XDG_CONFIG_HOME": None, "XDG_STATE_HOME": None}
+    dispatched, _, _ = bench.read_receipts(state / "receipts.jsonl")
+    assert [agent for agent, _ in dispatched] == ["claude"]
+
+
+# Stands in for syncmill: says what home and state it was given, then launches
+# the agent by name, the way syncmill does.
+_HOME_REPORTING_LAUNCHER = (
+    "import json, os, subprocess, sys\n"
+    "row = {'agent': 'launcher', 'pid': os.getpid()}\n"
+    "for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME',\n"
+    "            'SYNCMILL_RUNS__ROOT'):\n"
+    "    row[key] = os.environ.get(key)\n"
+    "with open(os.environ['SELFBENCH_SEEN'], 'a') as fh:\n"
+    "    fh.write(json.dumps(row) + '\\n')\n"
+    "subprocess.run(['claude'], check=True)\n"
+    "sys.exit(1)\n"
+)
+
+
+@pytest.mark.parametrize("ambient_home", [False, True], ids=["isolated", "ambient"])
+def test_a_sweep_gives_the_agents_the_home_its_header_names(
+    bench, tmp_path, monkeypatch, ambient_home,
+):
+    """The whole sequence, since each step can be right while the cell is not.
+
+    A sweep that recorded `ambient` and launched its agents on the scratch home
+    would publish a table for an experiment it never ran. syncmill's own home
+    is the scratch one in both modes.
+    """
+    ambient = tmp_path / "real-home"
+    ambient.mkdir()
+    monkeypatch.setenv("HOME", str(ambient))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    claude, seen = _home_recorder(tmp_path, "claude")
+    monkeypatch.setenv("SELFBENCH_SEEN", str(seen))
+    _use_fake_launcher(bench, monkeypatch, tmp_path, _HOME_REPORTING_LAUNCHER)
+    monkeypatch.setattr(bench, "seed_repo", lambda wd, task: None)
+    out = tmp_path / "results.jsonl"
+    bench.bench(["solo"], 60, out, dry_run=False, agents={"claude": claude},
+                ambient_home=ambient_home)
+
+    launcher, agent = _seen(seen)
+    assert (launcher["agent"], agent["agent"]) == ("launcher", "claude")
+    cell_state = Path(launcher["SYNCMILL_RUNS__ROOT"]).parent
+    scratch = _scratch_home(cell_state)
+    assert {k: launcher[k] for k in _HOME_VARS} == scratch
+    assert {k: agent[k] for k in _HOME_VARS} == (
+        {"HOME": str(ambient), "XDG_CONFIG_HOME": None, "XDG_STATE_HOME": None}
+        if ambient_home else scratch)
+    header = json.loads(out.read_text(encoding="utf-8").splitlines()[0])["experiment"]
+    assert header.get("agent_home") == ("ambient" if ambient_home else None)
+    assert ("agent_home" in header) is ambient_home
+
+
+def test_an_ambient_sweep_that_cannot_apply_its_mode_claims_no_file(
+    bench, tmp_path, monkeypatch,
+):
+    task = next(t for t in bench.load_tasks() if t["id"] == "slugify")
+    launched = _counting_cells(bench, monkeypatch, [task])
+    out = tmp_path / "results.jsonl"
+    agents = {"claude": "/opt/claude"}
+
+    with pytest.raises(SystemExit, match="resolved no agents"):
+        bench.bench(["solo"], 1, out, dry_run=False, ambient_home=True)
+    monkeypatch.setenv("HOME", "")
+    with pytest.raises(SystemExit, match="needs HOME"):
+        bench.bench(["solo"], 1, out, dry_run=False, agents=agents, ambient_home=True)
+    monkeypatch.delenv("HOME")
+    with pytest.raises(SystemExit, match="needs HOME"):
+        bench.bench(["solo"], 1, out, dry_run=False, agents=agents, ambient_home=True)
+    # An agent starts in its own worktree, where a relative home is elsewhere.
+    for name, home, value in (("HOME", "./devhome", "./devhome"),
+                              ("XDG_STATE_HOME", str(tmp_path), "state")):
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv(name, value)
+        with pytest.raises(SystemExit, match=f"absolute {name}"):
+            bench.bench(["solo"], 1, out, dry_run=False, agents=agents,
+                        ambient_home=True)
+        monkeypatch.delenv(name)
+    assert launched == []
+    assert not out.exists()
+    # A dry run launches nothing, so it has no mode to fail to apply.
+    assert bench.bench(["solo"], 1, out, dry_run=True, ambient_home=True) == 0
+    assert not out.exists()
+
+
+def test_the_header_names_the_agents_home_only_when_ambient(bench):
+    task = next(t for t in bench.load_tasks() if t["id"] == "slugify")
+    isolated = bench.experiment_fingerprint([task], 7)
+    assert "agent_home" not in isolated
+    assert bench.experiment_fingerprint([task], 7, (), True) == {
+        **isolated, "agent_home": "ambient"}
+
+
+@pytest.mark.parametrize("first", [False, True],
+                         ids=["isolated-then-ambient", "ambient-then-isolated"])
+def test_a_results_file_belongs_to_one_agent_home(bench, tmp_path, monkeypatch, first):
+    task = next(t for t in bench.load_tasks() if t["id"] == "slugify")
+    launched = _counting_cells(bench, monkeypatch, [task])
+    out = tmp_path / "results.jsonl"
+    agents = {"claude": "/opt/claude"}
+    bench.bench(["solo"], 1, out, dry_run=False, agents=agents, ambient_home=first)
+    before = out.read_text(encoding="utf-8")
+    launched.clear()
+
+    with pytest.raises(SystemExit, match=r"\(agent_home changed\).*new --out"):
+        bench.bench(["solo"], 1, out, dry_run=False, agents=agents,
+                    ambient_home=not first)
+    assert launched == []
+    assert out.read_text(encoding="utf-8") == before
+
+    bench.bench(["solo", "compete"], 1, out, dry_run=False, agents=agents,
+                ambient_home=first)
+    assert [r["arm"] for r in _result_rows(out)] == ["solo", "compete"]
+
+
+@pytest.mark.parametrize(
+    ("ambient_home", "says", "omits"),
+    [
+        (False, "isolates each cell's HOME", "--ambient-home"),
+        (True, "runs the agents on the home this command was started with "
+               "(--ambient-home)", "isolates each cell's HOME"),
+    ],
+    ids=["isolated", "ambient"],
+)
+def test_a_dry_run_says_which_home_the_agents_would_get(
+    bench, capsys, ambient_home, says, omits,
+):
+    assert bench.bench(["solo"], 1, Path("unused"), dry_run=True,
+                       ambient_home=ambient_home) == 0
+    note = capsys.readouterr().out.splitlines()[-1]
+    assert says in note and omits not in note, note
+    assert "these lines use your ambient configuration" in note
+
+
 def test_an_agent_group_with_a_live_member_counts_as_running(bench):
     """The leader can exit while a descendant still holds the agent's pipes."""
     leader = subprocess.Popen(
@@ -1859,7 +2100,15 @@ def test_main_passes_the_lineup_to_the_sweep(bench, tmp_path, monkeypatch):
         "--out", str(tmp_path / "r.jsonl")])
     assert bench.main() == 0
     assert seen == {"disabled": ("codex", "kimi-code"),
-                    "agents": {"claude": "/opt/claude"}}
+                    "agents": {"claude": "/opt/claude"}, "ambient_home": False}
+
+    seen.clear()
+    monkeypatch.setattr(bench.sys, "argv", [
+        "run_selfbench.py", "--arms", "solo", "--ambient-home",
+        "--out", str(tmp_path / "r.jsonl")])
+    assert bench.main() == 0
+    assert seen == {"disabled": (), "agents": {"claude": "/opt/claude"},
+                    "ambient_home": True}
 
 
 @pytest.mark.parametrize("argv", [
