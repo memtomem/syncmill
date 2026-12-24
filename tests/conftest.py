@@ -505,7 +505,15 @@ class FakeWorktreePool:
         self.acquired: list[str] = []  # agent_ids, in acquire order
         self.handed: list[FakeWorktree] = []
         self.cleaned = False
+        self.stopped: list[tuple[int, str, FakeWorktree]] = []
         self._n = 0
+
+    def note_stopped(self, index, agent_id, worktree) -> None:
+        self.stopped.append((index, agent_id, worktree))
+
+    @property
+    def stopped_attempts(self) -> list:
+        return []
 
     def acquire(self, agent_id: str) -> FakeWorktree:
         self._n += 1

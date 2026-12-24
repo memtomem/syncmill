@@ -40,6 +40,7 @@ from syncmill.config import SyncmillConfig
 from syncmill.gates import QualityGate
 from syncmill.memory import SyncmillMemory
 from syncmill.models import (
+    FailureKind,
     GateReport,
     Task,
     TaskResult,
@@ -307,6 +308,20 @@ def _enrich_prompt(
     if context:
         return f"{head}Task: {prompt}"
     return prompt
+
+
+def _note_stopped(
+    result: TaskResult, worktree: Worktree, pool: WorktreePool, index: int
+) -> None:
+    """Mark the worktree of an attempt that a timeout or turn limit cut short.
+
+    ``index`` is the attempt's 1-based position in the run. Read from the attempt's
+    own ``failure_kind``: an aggregate failure drops it when the attempts differ.
+    """
+    if worktree.is_git and result.failure_kind in (
+        FailureKind.TIMEOUT, FailureKind.TURN_LIMIT
+    ):
+        pool.note_stopped(index, result.agent_id, worktree)
 
 
 def _collect_files_changed(result: TaskResult, worktree: Worktree) -> None:

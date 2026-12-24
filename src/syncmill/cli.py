@@ -2400,14 +2400,34 @@ def runs_prune(repo: Path, keep: int, dry_run: bool) -> None:
 @click.option(
     "--repo", default=".", type=click.Path(path_type=Path), help=_PROJECT_REPO_HELP
 )
-def diff_run(run_id: str, repo: Path) -> None:
+@click.option(
+    "--stopped",
+    type=click.IntRange(min=1),
+    metavar="N",
+    help="Print the unfinished diff of attempt N, which hit a timeout or turn limit "
+    "in a failed run.",
+)
+def diff_run(run_id: str, repo: Path, stopped: int | None) -> None:
     """Print the preserved winner patch for a run.
 
     At a terminal, control characters and invalid UTF-8 are shown escaped;
     redirected output is the stored patch byte for byte."""
     _, _, store = _project_artifacts(repo)
     try:
-        echo_patch(store.patch(run_id))
+        if stopped is not None:
+            echo_patch(store.stopped_patch(run_id, stopped))
+            return
+        patch = store.patch(run_id)
+        echo_patch(patch)
+        if not patch:
+            for index in store.stopped_indexes(run_id):
+                echo(
+                    "[syncmill] This run has no result, but unfinished work was kept: "
+                    + printable_command(
+                        "syncmill", "diff", args=[run_id], options=["--stopped", index]
+                    ),
+                    err=True,
+                )
     except (ArtifactError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 

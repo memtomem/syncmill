@@ -24,6 +24,7 @@ from syncmill.strategies.base import (
     _monitor_status,
     _monitor_streaming,
     _no_stages_failure,
+    _note_stopped,
     _select_span,
     _select_winner,
     _trace_attempt,
@@ -227,6 +228,8 @@ class CompeteStrategy:
             )
 
         if winner_result is None:
+            for index, (result, worktree) in enumerate(zip(results, worktrees), 1):
+                _note_stopped(result, worktree, pool, index)
             # Nobody completed, or completers all failed the gate (which downgrades
             # them to FAILED in `results`, so the aggregate names the gate failure).
             # Same all-failed shape as Route, but agents ran concurrently, so the

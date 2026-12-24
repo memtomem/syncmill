@@ -181,6 +181,15 @@ def test_workflow_ids_are_pinned():
     assert workflow_final_run_id("wf-1") == "wf-1-final"
 
 
+def test_stopped_patch_name_is_pinned():
+    # Stored: the file name of a failed run's unfinished diff; the manifest entry
+    # holds only the index. Used: `diff --stopped N` derives the name again.
+    from syncmill.artifacts import stopped_patch_name
+
+    assert stopped_patch_name(1) == "stopped-1.patch"
+    assert stopped_patch_name(12) == "stopped-12.patch"
+
+
 def test_memory_namespace_names_are_pinned():
     # Stored: every memory row's namespace, every day file's name, and the
     # LangGraph store namespace. Used: reads, GC and purge re-derive them; a

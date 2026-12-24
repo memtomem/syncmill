@@ -198,7 +198,9 @@ def test_interactive_run_saves_the_gate_then_shows_and_applies(monkeypatch, proj
     assert "[gate]" in toml_path().read_text()
     assert calls["run"][0]["agent"] == "codex"
     assert calls["run"][0]["gate_env"] is None  # saved, so the file carries it
-    assert calls["diff"] == [{"run_id": "RUN-1", "repo": cli_module.Path(".")}]
+    assert calls["diff"] == [
+        {"run_id": "RUN-1", "repo": cli_module.Path("."), "stopped": None}
+    ]
     assert calls["apply"][0]["verify"] is True
 
 
