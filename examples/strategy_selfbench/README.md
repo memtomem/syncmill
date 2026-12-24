@@ -102,6 +102,10 @@ cannot start syncmill at all is caught by a probe before the first cell, not
 recorded as losses: recorded as them it produced a table of honest-looking
 zeros.
 
+`--timeout` here bounds a whole cell (default 900 seconds) and is separate from
+syncmill's own per-agent `timeout_seconds`, which is longer. Raise it for tasks
+bigger than this corpus.
+
 A cell that runs past `--timeout`, or a sweep you stop with Ctrl-C, gets
 SIGINT first. syncmill starts every agent in a session of its own, so only
 syncmill can stop them, and SIGINT is the signal it handles. The cell then has

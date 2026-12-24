@@ -5207,7 +5207,10 @@ def _apply_default_team(config: SyncmillConfig) -> str | None:
     help="Exclude an agent from the run (repeatable) — e.g. drive it "
     "interactively yourself while syncmill orchestrates the rest.",
 )
-@click.option("--timeout", "-t", default=None, type=int, help="Override timeout in seconds")
+@click.option(
+    "--timeout", "-t", default=None, type=click.IntRange(min=1),
+    help="Seconds each agent call may take (overrides timeout_seconds)",
+)
 @click.option(
     "--repo",
     "-r",
@@ -5690,7 +5693,7 @@ def agents():
             echo(f"  {i}. ", nl=False)
             secho(agent_id, fg=color, bold=True, nl=False)
             echo(f" [{status}]", nl=False)
-            echo(f"  timeout={agent_cfg.timeout_seconds}s, max_turns={agent_cfg.max_turns}")
+            echo(f"  {agent_cfg.limits_text(agent_id)}")
     finally:
         supervisor.close()
         close_event_loop()

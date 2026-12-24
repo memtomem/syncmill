@@ -952,13 +952,60 @@ def test_execute_failed_with_no_message(monkeypatch, tmp_path):
     assert r.error is None
 
 
+def test_claude_gets_a_turn_flag_only_when_one_is_configured():
+    assert "--max-turns" not in ClaudeAgent(AgentConfig())._build_command("P")
+    argv = ClaudeAgent(AgentConfig(max_turns=7))._build_command("P")
+    assert argv[argv.index("--max-turns") + 1] == "7"
+
+
+def test_a_timeout_names_the_settings_to_raise(monkeypatch, tmp_path):
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired("claude", 5)
+
+    monkeypatch.setattr(A, "_sync_run", slow)
+    result = ClaudeAgent().execute("p", tmp_path, timeout=5)
+    assert "timeout_seconds" in result.error and "--timeout" in result.error
+    assert result.failure_kind is FailureKind.TIMEOUT
+
+
+def _turn_limit(**over):
+    return {"type": "result", "subtype": "error_max_turns", "is_error": True,
+            "errors": ["Timed out after 1s of nonsense"], **over}
+
+
+@pytest.mark.parametrize(("events", "error", "kind"), [
+    ([_turn_limit()], "Stopped at the turn limit", FailureKind.TURN_LIMIT),
+    # The limit wins over other fields and over an error the CLI recovered from.
+    ([{"type": "error", "error": {"type": "rate_limit_error", "message": "429"}},
+      _turn_limit(result="API Error: 429 x", api_error_status=429)],
+     "Stopped at the turn limit", FailureKind.TURN_LIMIT),
+    # Another failed subtype without a result stays unknown.
+    ([_turn_limit(subtype="error_during_execution")], "Unknown Claude error", None),
+])
+def test_claude_turn_limit_is_named_and_classified(events, error, kind):
+    out, agent = json.dumps(events), ClaudeAgent()
+    assert agent._is_error_output(out).startswith(error)
+    assert agent._classify_failure(out, "") is kind
+
+
+def test_a_later_success_outranks_a_turn_limit():
+    out = json.dumps([_turn_limit(), {"type": "result", "is_error": False, "result": "ok"}])
+    assert ClaudeAgent()._is_error_output(out) is None
+    assert ClaudeAgent()._classify_failure(out, "") is None
+
+
+def test_limits_are_not_the_environment():
+    assert {k for k in FailureKind if not k.is_environment} == {
+        FailureKind.TIMEOUT, FailureKind.TURN_LIMIT}
+
+
 def test_execute_timeout(monkeypatch, tmp_path):
     exc = subprocess.TimeoutExpired(cmd=["claude"], timeout=5, output="partial")
     _patch_run(monkeypatch, raise_exc=exc)
     r = ClaudeAgent().execute("p", tmp_path, timeout=5)
     assert r.status is TaskStatus.FAILED
     assert r.exit_code == -1
-    assert r.error == "Timed out after 5s"
+    assert r.error .startswith("Timed out after 5s; to allow longer")
     assert r.output == "partial"
     assert r.failure_kind is FailureKind.TIMEOUT
 
@@ -1148,7 +1195,7 @@ def test_aexecute_timeout_kills_and_reaps_child(monkeypatch, tmp_path):
     r = run_async(ClaudeAgent().aexecute("p", tmp_path, timeout=0.05))
     assert r.status is TaskStatus.FAILED
     assert r.exit_code == -1
-    assert r.error == "Timed out after 0.05s"
+    assert r.error .startswith("Timed out after 0.05s; to allow longer")
     assert r.failure_kind is FailureKind.TIMEOUT
     assert r.output == ""  # asyncio drops buffered output of a killed child
     # the child was SIGKILLed and reaped — no zombie left behind
@@ -1164,7 +1211,7 @@ def test_aexecute_timeout_reap_is_bounded_not_hanging(monkeypatch, tmp_path):
     created = _patch_exec(monkeypatch, proc=_FakeProc(hang=True, hang_wait=True))
     r = run_async(ClaudeAgent().aexecute("p", tmp_path, timeout=0.05))
     assert r.status is TaskStatus.FAILED
-    assert r.error == "Timed out after 0.05s"
+    assert r.error .startswith("Timed out after 0.05s; to allow longer")
     # the child was still SIGKILLed even though the reap itself timed out
     assert created["proc"].killed is True
     assert created["proc"].waited is True
@@ -1377,10 +1424,10 @@ def test_aexecute_teed_timeout_marks_sink(monkeypatch, tmp_path):
         r = run_async(ClaudeAgent().aexecute("p", tmp_path, timeout=0.05))
     assert r.status is TaskStatus.FAILED
     assert r.output == ""  # the result contract is unchanged on timeout
-    assert r.error == "Timed out after 0.05s"
+    assert r.error .startswith("Timed out after 0.05s; to allow longer")
     joined = sink.joined("claude").decode()
     assert "partial-output" in joined  # the live view kept the early bytes
-    assert "timed out after 0.05s" in joined  # + a marker so the pane self-explains
+    assert "Timed out after 0.05s" in joined  # + a marker so the pane self-explains
     assert created["proc"].killed is True
 
 
@@ -1398,7 +1445,7 @@ def test_aexecute_teed_reap_is_bounded_not_hanging(monkeypatch, tmp_path):
     assert r.output == ""
     assert proc.waited and proc.killed
     assert b'{"result":"ok"}' in sink.joined("claude")
-    assert b'timed out' in sink.joined("claude")
+    assert b'Timed out after' in sink.joined("claude")
 
 
 def test_aexecute_isolated_tees_each_agent_through_fanout(monkeypatch, tmp_path):
@@ -1668,7 +1715,7 @@ def test_aexecute_isolated_honors_per_agent_timeout_without_aborting_others(
     assert by_id["claude"].status is TaskStatus.COMPLETED
     assert by_id["codex"].status is TaskStatus.COMPLETED
     assert by_id["kimi-code"].status is TaskStatus.FAILED
-    assert by_id["kimi-code"].error == "Timed out after 0.05s"
+    assert by_id["kimi-code"].error .startswith("Timed out after 0.05s; to allow longer")
     assert procs["kimi"].killed is True  # the hung child (binary `kimi`) was reaped
 
 
@@ -2157,7 +2204,7 @@ def test_aexecute_real_subprocess_timeout(tmp_path):
     agent = _PyAgent("import time; time.sleep(30)")
     r = run_async(agent.aexecute("p", tmp_path, timeout=0.3))
     assert r.status is TaskStatus.FAILED
-    assert r.error == "Timed out after 0.3s"
+    assert r.error .startswith("Timed out after 0.3s; to allow longer")
 
 
 # ── AgentRegistry ────────────────────────────────────────────────────────

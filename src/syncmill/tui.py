@@ -4012,7 +4012,7 @@ class SyncmillTuiApp(App[None]):
             cfg = self._config.agent_config(agent_id)
             lines.append(
                 f"{index}. {agent_id} [{'enabled' if cfg.enabled else 'disabled'}] "
-                f"timeout={cfg.timeout_seconds}s max_turns={cfg.max_turns}"
+                + cfg.limits_text(agent_id)
             )
         # A status subprocess can finish while the screen is being removed.
         # Keep its result, but do not turn an advisory refresh into a worker

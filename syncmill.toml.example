@@ -135,14 +135,15 @@ db_path = "~/.memtomem/memtomem.db"
 # Per-agent settings. The table name is the agent's CONFIG FIELD name, so the
 # hyphenated `kimi-code` agent is the underscored [kimi_code] table (matching the
 # SYNCMILL_KIMI_CODE__ env prefix). max_turns is only honored by claude.
+# timeout_seconds bounds one agent call, not the whole run.
 # output_max_bytes caps combined raw stdout/stderr per invocation; overflow
 # terminates the call as failed. Env example: SYNCMILL_CODEX__OUTPUT_MAX_BYTES.
 [claude]
 workflow_env_allowlist = []
 enabled = true
-timeout_seconds = 300
+timeout_seconds = 2700
 output_max_bytes = 33554432  # 32 MiB
-max_turns = 10
+# max_turns = 100  # unset by default: no turn limit
 # Claude only, optional. syncmill passes Claude Code no permission mode by
 # default, so your Claude Code settings decide what a non-interactive claude
 # may do; with settings that allow nothing extra it is denied its edits and
@@ -158,13 +159,13 @@ max_turns = 10
 [codex]
 workflow_env_allowlist = []
 enabled = true
-timeout_seconds = 300
+timeout_seconds = 2700
 output_max_bytes = 33554432  # 32 MiB
 
 [kimi_code]
 workflow_env_allowlist = []
 enabled = true
-timeout_seconds = 300
+timeout_seconds = 2700
 output_max_bytes = 33554432  # 32 MiB
 
 # Quality gates (#10): commands run against an agent's worktree after it finishes;

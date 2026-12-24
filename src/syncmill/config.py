@@ -60,8 +60,12 @@ class AgentConfig(BaseModel):
     enabled: bool = True
     # ge=1: a zero/negative timeout makes every agent "time out" instantly with
     # empty output and no explanation (asyncio.wait_for(…, 0) fires immediately).
-    timeout_seconds: int = Field(default=300, ge=1)
-    max_turns: int = 10
+    # 45 minutes per agent call: repository-sized tasks that passed took 25 to 35,
+    # test runs included, and a limit reached discards the attempt's work.
+    timeout_seconds: int = Field(default=2700, ge=1)
+    # Honored by claude only. None passes no limit, as for the other agents; the
+    # timeout still bounds the call.
+    max_turns: int | None = None
     # Combined raw stdout + stderr per provider invocation.
     output_max_bytes: int = Field(default=32 * 1024 * 1024, ge=1)
     workflow_env_allowlist: list[str] = Field(default_factory=list, max_length=ENV_ALLOWLIST_MAX_NAMES)
@@ -71,6 +75,14 @@ class AgentConfig(BaseModel):
     # non-interactive claude may do. One accepted value, so a typo fails here
     # instead of failing every claude attempt at launch.
     permission_mode: Literal["acceptEdits"] | None = None
+
+    def limits_text(self, agent_id: str) -> str:
+        """This agent's limits, naming only the ones it honors."""
+        text = f"timeout={self.timeout_seconds}s"
+        if agent_id != "claude":
+            return text
+        turns = "no limit" if self.max_turns is None else self.max_turns
+        return f"{text}, max_turns={turns}"
 
     @field_validator("workflow_env_allowlist")
     @classmethod

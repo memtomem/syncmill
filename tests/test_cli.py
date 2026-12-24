@@ -4195,7 +4195,7 @@ def test_run_team_timeout_touches_only_team_agents(monkeypatch, runner):
     assert res.exit_code == 0
     cfg = h["config"]
     assert cfg.codex.timeout_seconds == 99
-    assert cfg.claude.timeout_seconds == 300  # not in the team → untouched
+    assert cfg.claude.timeout_seconds == 2700  # not in the team → untouched
 
 
 def test_run_team_empty_flag_ignored(monkeypatch, runner):
@@ -6367,3 +6367,9 @@ def test_room_worker_refuses_an_oversized_prompt_fd(runner):
         writer.join(timeout=10)
     assert res.exit_code != 0
     assert f"prompt exceeds {_ROOM_PROMPT_MAX_BYTES} bytes" in res.output
+
+
+@pytest.mark.parametrize("value", ["0", "-5"])
+def test_run_refuses_a_timeout_below_one_second(value):
+    result = CliRunner().invoke(cli, ["run", "x", "--timeout", value])
+    assert result.exit_code == 2 and "--timeout" in result.output

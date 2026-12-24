@@ -30,8 +30,8 @@ def test_defaults():
     assert c.memory.mem0.config == {}
     assert c.memory.langgraph.db_path == "~/.syncmill/langgraph.db"
     assert c.claude.enabled is True
-    assert c.claude.timeout_seconds == 300
-    assert c.claude.max_turns == 10
+    assert c.claude.timeout_seconds == 2700
+    assert c.claude.max_turns is None
     assert c.tui.state_dir == "~/.syncmill/tui"
     assert c.tui.keep_jobs == 20
     assert c.tui.log_max_bytes == 10 * 1024 * 1024
@@ -48,7 +48,7 @@ def test_nested_configs_ignore_unprefixed_environment(monkeypatch):
     assert config.board == BoardConfig()
     assert config.tui == TuiConfig()
     assert config.monitor == MonitorConfig()
-    assert AgentConfig().timeout_seconds == 300
+    assert AgentConfig().timeout_seconds == 2700
 
 
 def test_prefixed_nested_environment_still_wins(monkeypatch):
@@ -1189,3 +1189,9 @@ def test_example_configuration_is_loadable():
     config = SyncmillConfig(**tomllib.loads(example.read_text()))
     assert config.agent_priority
     assert config.workflow.max_agent_calls >= 2
+
+
+def test_limits_text_names_only_the_limits_an_agent_honors():
+    assert AgentConfig().limits_text("claude") == "timeout=2700s, max_turns=no limit"
+    assert AgentConfig(max_turns=9).limits_text("claude") == "timeout=2700s, max_turns=9"
+    assert AgentConfig(max_turns=9).limits_text("codex") == "timeout=2700s"

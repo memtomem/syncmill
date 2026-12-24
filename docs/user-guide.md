@@ -762,8 +762,8 @@ worker that is still running is never removed.
 uv run --project "$SYNCMILL_SRC" syncmill agents
 ```
 
-Shows agents in priority order with their enabled/disabled state, timeout, and max
-turns.
+Shows agents in priority order with their enabled/disabled state and timeout, and
+claude's turn limit.
 
 ### `strategies` — list orchestration strategies
 
@@ -1428,8 +1428,8 @@ three for a single invocation.
 | `SYNCMILL_MEMORY__MEM0__TELEMETRY`  | `false`                       | Value used on the process's first `mem0` import.          |
 | `SYNCMILL_MEMORY__LANGGRAPH__DB_PATH` | `~/.syncmill/langgraph.db`  | Persistent LangGraph SQLite store.                        |
 | `SYNCMILL_CLAUDE__ENABLED`          | `true`                        | Enable/disable an agent.                                  |
-| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS`  | `300`                         | Per-agent timeout (seconds).                              |
-| `SYNCMILL_CLAUDE__MAX_TURNS`        | `10`                          | Per-agent max turns (honored by `claude` only).          |
+| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS`  | `2700`                        | Seconds one agent call may take.                          |
+| `SYNCMILL_CLAUDE__MAX_TURNS`        | unset                         | Turn limit (`claude` only); unset passes none.            |
 | `SYNCMILL_CLAUDE__PERMISSION_MODE`  | unset                         | `acceptEdits`: pass Claude Code that [permission mode](#what-each-agent-may-do-in-its-worktree) (`claude` only). |
 | `SYNCMILL_COUNCIL__ROUNDS`          | `1`                           | Council critique rounds (≥1).                             |
 | `SYNCMILL_DECOMPOSE__MAX_SUBTASKS`  | `8`                           | Max subtasks the decompose planner may produce (≥1).     |
@@ -1448,6 +1448,20 @@ The per-agent sub-configs (`CLAUDE`, `CODEX`, `KIMI_CODE`) all accept `ENABLED`,
 `TIMEOUT_SECONDS`, and `MAX_TURNS`; `PERMISSION_MODE` is accepted for `CLAUDE` only.
 Note the hyphenated agent id `kimi-code` maps to
 the **underscored** env prefix `SYNCMILL_KIMI_CODE__…`.
+
+#### Choosing the limits
+
+`timeout_seconds` bounds one agent call, not the whole run. `route` tries agents one
+after another and `council` calls each agent once per phase, so those add up: three
+agents that all hang can hold a `route` run for three times the limit. A workflow also
+has its own deadline (`[workflow]`), which its nodes share. The default is 45 minutes
+because tasks on a real repository, with its test suite, were measured at 25 to 35. An
+agent stopped at a limit loses its edits in a plain `run`, so set the limit above what
+the task needs, and lower it (`--timeout 300`) for a quick question.
+
+`max_turns` limits claude's turns and is unset by default; the timeout still applies.
+Set it if you want a second bound on cost. A run stopped by either limit names the
+setting to raise.
 
 ### Stream traces to Phoenix
 
@@ -1535,7 +1549,7 @@ repo_root = "."
 
 [claude]
 timeout_seconds = 600
-max_turns = 12
+# max_turns = 100
 # Optional, claude only: Claude Code's mode for accepting file changes in a run's
 # working directory (see "What each agent may do in its worktree").
 # permission_mode = "acceptEdits"

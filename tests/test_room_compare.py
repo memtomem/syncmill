@@ -54,6 +54,7 @@ class Room:
         *,
         progress: list[str] | None = None,
         lease: int = 3600,
+        owner: str = "worker",
         provenance: dict | None = None,
     ) -> dict:
         rnd = self.store.start_round(
@@ -61,7 +62,7 @@ class Room:
             prompt="SECRET-PROMPT",
             source_fingerprint=FP,
             snapshot_commit="base",
-            lease_owner="worker",
+            lease_owner=owner,
             lease_timeout_seconds=lease,
             max_rounds=10,
             provenance=provenance,
@@ -520,6 +521,35 @@ def test_running_round_with_expired_lease_is_not_in_progress(make_room):
     [missing] = room.compare(now=time.time() + 60).groups[0].missing
     assert missing.status == "no_candidate"
     assert "lease expired" in missing.evidence
+
+
+def test_a_live_worker_past_its_lease_is_still_in_progress(make_room):
+    """Reading must not collect the worker either: its exit status belongs to
+    whoever started it."""
+    import subprocess
+    import sys
+
+    worker = subprocess.Popen([sys.executable, "-c", "input(); raise SystemExit(7)"],
+                              stdin=subprocess.PIPE)
+    try:
+        room = make_room(["a"])
+        room.start(lease=1, owner=f"{worker.pid}-token")
+        later = time.time() + 60
+        [missing] = room.compare(now=later).groups[0].missing
+        assert (missing.status, missing.evidence) == ("in_progress", ())
+        worker.stdin.write(b"\n")
+        worker.stdin.close()
+        # Exited but not collected yet, at some point in here.
+        for _ in range(40):
+            room.compare(now=later)
+            time.sleep(0.01)
+        assert worker.wait(timeout=10) == 7
+        [missing] = room.compare(now=later).groups[0].missing
+        assert missing.status == "no_candidate" and "lease expired" in missing.evidence
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
 
 
 # ------------------------------------------------------- rounds / source

@@ -1602,6 +1602,8 @@ _VERDICT = dict(
          ("strategy-failed", "run record failed")),
         ({"run_state": "failed", "returncode": 1, "failure_kind": FailureKind.TIMEOUT},
          ("strategy-failed", "run record failed")),
+        ({"run_state": "failed", "returncode": 1, "failure_kind": FailureKind.TURN_LIMIT},
+         ("strategy-failed", "run record failed")),
     ],
     ids=lambda v: v[1] if isinstance(v, tuple) else None,
 )
