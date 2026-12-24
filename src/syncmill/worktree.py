@@ -288,6 +288,19 @@ def pinned_git_env(
     return env
 
 
+_GITLINK_HEADER = re.compile(
+    rb"^(?:(?:new file mode|deleted file mode|old mode|new mode) 160000"
+    rb"|index [0-9a-f]+\.\.[0-9a-f]+ 160000)$",
+    re.MULTILINE,
+)
+
+
+def patch_has_gitlink(patch: bytes) -> bool:
+    """Whether a captured patch records an embedded repository. A patch holds
+    only the commit id of one, so it cannot rebuild that repository's files."""
+    return _GITLINK_HEADER.search(patch) is not None
+
+
 def capture_changes(
     workdir: Path, base_commit: str | None = None, *, git_dir: Path | None
 ) -> CapturedChanges:
@@ -1037,6 +1050,16 @@ class WorktreePool:
     @property
     def recovery_path(self) -> Path | None:
         return self._snapshot.run_root if self._snapshot is not None else None
+
+    @property
+    def retention_recorded(self) -> bool:
+        """Whether the marker ``retain()`` writes is on disk. Without it the
+        sweep deletes the workspace once this process has exited."""
+        root = self.recovery_path
+        try:
+            return root is not None and (root / _RECOVERY_MARKER).is_file()
+        except OSError:
+            return False
 
 
 def write_run_sentinel(run_root: Path) -> None:

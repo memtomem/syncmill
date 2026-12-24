@@ -2419,17 +2419,25 @@ def diff_run(run_id: str, repo: Path, stopped: int | None) -> None:
             return
         patch = store.patch(run_id)
         echo_patch(patch)
-        if not patch:
-            for index in store.stopped_indexes(run_id):
-                echo(
-                    "[syncmill] This run has no result, but unfinished work was kept: "
-                    + printable_command(
-                        "syncmill", "diff", args=[run_id], options=["--stopped", index]
-                    ),
-                    err=True,
-                )
     except (ArtifactError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
+    if patch:
+        return
+    # The (empty) result was read; what follows is a hint and never fails it.
+    try:
+        indexes = store.stopped_indexes(run_id)
+    except (ArtifactError, OSError) as exc:
+        echo(f"[syncmill] Could not look for unfinished work: {printable_name(str(exc))}", err=True)
+        return
+    selector = [] if repo == Path(".") else ["--repo", repo]
+    for index in indexes:
+        echo(
+            "[syncmill] This run has no result, but unfinished work was kept: "
+            + printable_command(
+                "syncmill", "diff", args=[run_id], options=["--stopped", index, *selector]
+            ),
+            err=True,
+        )
 
 
 def _heal_workflow_approval(
@@ -2755,6 +2763,8 @@ def continue_run(run_id: str, prompt: str, repo: Path, fork: bool) -> None:
         Path(config.workspace.root), older_than=config.workspace.stale_seconds
     )
     supervisor = Supervisor(config)
+    if repo != Path("."):
+        supervisor.project_repo = repo.expanduser().resolve()
     task = Task(prompt=prompt)
     try:
         with progress_to(_echo_progress):
@@ -5644,6 +5654,8 @@ def run(
     )
 
     supervisor = Supervisor(config)
+    if repo:
+        supervisor.project_repo = Path(repo).expanduser().resolve()
     task = Task(prompt=prompt, tags=cap_list)
 
     try:

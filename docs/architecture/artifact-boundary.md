@@ -33,9 +33,10 @@ run; `stopped_patch` derives the file name from the index and checks size and di
 Listings do not read the key, so a damaged entry cannot hide a run. The Supervisor
 captures after the failed run is saved, from worktrees the strategy noted
 (`WorktreePool.note_stopped`; route, compete and pipeline only). When a diff cannot be
-kept (capture error, over 32 MiB, no time left, busy lock, run pruned meanwhile) it
+kept (capture error, a nested Git repository, over 32 MiB, no time left, busy lock, run pruned meanwhile) it
 retains the workspace instead. Either outcome is appended to the returned error text,
-which `run`, `continue`, a monitored run and the board all show; the stored
+which `run`, `continue` and a monitored run show and a board item stores as its
+blocked reason; the stored
 `result.json` keeps the original error.
 
 The configured state root and its ancestors are trusted. This boundary prevents

@@ -65,10 +65,12 @@ from syncmill.terminal import printable_command
 from syncmill.tracer import build_tracer, flush_trace, run_span
 from syncmill.worktree import (
     PatchCaptureError,
+    StoppedAttempt,
     WorktreePool,
     WorkspaceError,
     capture_changes,
     capture_repository_snapshot,
+    patch_has_gitlink,
 )
 from syncmill.workflow import (
     WorkflowCoordinator,
@@ -82,6 +84,27 @@ logger = logging.getLogger(__name__)
 #: No capture of an unfinished diff starts later than this after the first one.
 #: A started capture is bounded by its own git timeouts.
 _STOPPED_CAPTURE_START_SECONDS = 120.0
+
+
+def _store_stopped_diff(
+    run_id: str, attempt: StoppedAttempt, store: ArtifactStore, seed_patch: bytes | None
+) -> int:
+    """Store one stopped attempt's diff; the number of files in it, 0 for no work.
+
+    A function of its own so each diff is released before the next is captured.
+    """
+    changes = capture_changes(
+        attempt.worktree.path,
+        attempt.worktree.base_commit,
+        git_dir=attempt.worktree.git_dir,
+    )
+    patch = changes.patch.encode("utf-8", errors="surrogateescape")
+    if not patch or patch == seed_patch:
+        return 0  # nothing beyond what the worktree started with
+    if patch_has_gitlink(patch):
+        raise PatchCaptureError("it contains a nested Git repository")
+    store.keep_stopped(run_id, attempt.index, attempt.agent_id, patch, len(changes.files))
+    return len(changes.files)
 
 _SCRATCH_GC_BATCH_SIZE = 100
 
@@ -303,6 +326,11 @@ def _append_trace_degradation(degraded: list[str], trace: dict | None) -> None:
 class Supervisor:
     """Central orchestrator. The only component that touches both agents and memory."""
 
+    #: The ``--repo`` the user selected a project with, for commands printed back;
+    #: ``None`` when the project came from the current directory.
+    project_repo: Path | None = None
+
+
     def __init__(self, config: SyncmillConfig):
         require_supported_platform()
         self._config = config
@@ -369,35 +397,29 @@ class Supervisor:
             try:
                 if time.monotonic() >= deadline:
                     raise PatchCaptureError("no time left to capture it")
-                changes = capture_changes(
-                    attempt.worktree.path,
-                    attempt.worktree.base_commit,
-                    git_dir=attempt.worktree.git_dir,
-                )
-                patch = changes.patch.encode("utf-8", errors="surrogateescape")
-                if not patch or patch == seed_patch:
-                    continue  # nothing beyond what the worktree started with
-                store.keep_stopped(
-                    run_id, attempt.index, attempt.agent_id, patch, len(changes.files)
-                )
+                count = _store_stopped_diff(run_id, attempt, store, seed_patch)
             except Exception as exc:
                 logger.warning("could not keep unfinished work", exc_info=True)
                 pool.retain()
                 self.recovery_workspace = pool.recovery_path
-                notes.append(
+                note = (
                     f"{attempt.agent_id}'s unfinished work could not be saved as a "
                     f"diff ({exc}); recovery workspace: {pool.recovery_path}"
                 )
+                if not pool.retention_recorded:
+                    note += ". Copy what you need now: a later run may delete it."
+                notes.append(note)
                 continue
-            count = len(changes.files)
-            notes.append(
-                f"{attempt.agent_id}'s unfinished work was kept ({count} "
-                f"file{'' if count == 1 else 's'}, not applied). To see it: "
-                + printable_command(
+            if count:
+                selector = ["--repo", self.project_repo] if self.project_repo else []
+                command = printable_command(
                     "syncmill", "diff", args=[run_id],
-                    options=["--stopped", attempt.index],
+                    options=["--stopped", attempt.index, *selector],
                 )
-            )
+                notes.append(
+                    f"{attempt.agent_id}'s unfinished work was kept ({count} "
+                    f"file{'' if count == 1 else 's'}, not applied). To see it: {command}"
+                )
         if notes:
             result.error = "\n".join([result.error or "", *notes]).lstrip("\n")
 

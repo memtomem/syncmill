@@ -1228,16 +1228,14 @@ class ArtifactStore:
                 raise ArtifactError(
                     f"run {run_id} is {current.get('state')!r}, not failed"
                 )
-            entries = current.get("stopped_work", [])
-            if not isinstance(entries, list) or any(
-                not isinstance(entry, dict) or entry.get("index") == index
-                for entry in entries
-            ):
-                raise ArtifactError(f"cannot add unfinished work {index} to run {run_id}")
-            self._io.write(artifact.path / stopped_patch_name(index), patch)
-            self._compare_and_swap_manifest(artifact.path, current, {
+            # Checked as the reader will: an entry it refuses would make this
+            # diff unreadable after the caller has let the worktree go.
+            entries = self._stopped_entries(artifact)
+            if index in entries:
+                raise ArtifactError(f"run {run_id} already kept unfinished work {index}")
+            replacement = {
                 **current,
-                "stopped_work": [*entries, {
+                "stopped_work": [*entries.values(), {
                     "index": index,
                     "agent_id": agent_id,
                     "patch_sha256": _digest(patch),
@@ -1245,7 +1243,10 @@ class ArtifactStore:
                     "files_changed_count": files_changed,
                 }],
                 "updated_at": _now(),
-            })
+            }
+            self._stopped_entries(RunArtifact(run_id, artifact.path, replacement))
+            self._io.write(artifact.path / stopped_patch_name(index), patch)
+            self._compare_and_swap_manifest(artifact.path, current, replacement)
 
     def _stopped_entries(self, artifact: RunArtifact) -> dict[int, dict[str, Any]]:
         entries = artifact.manifest.get("stopped_work", [])
@@ -1257,6 +1258,9 @@ class ArtifactStore:
             and type(entry.get("patch_bytes")) is int
             and 0 < entry["patch_bytes"] <= STOPPED_PATCH_MAX_BYTES
             and isinstance(entry.get("patch_sha256"), str)
+            and isinstance(entry.get("agent_id"), str)
+            and type(entry.get("files_changed_count")) is int
+            and entry["files_changed_count"] >= 0
         }
         if not isinstance(entries, list) or len(valid) != len(entries):
             raise ArtifactError(

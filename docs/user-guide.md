@@ -1503,17 +1503,19 @@ syncmill diff <run-id> --stopped 1
 ```
 
 This is unfinished work. The run still counts as failed and `syncmill apply` refuses it.
-To use the edits, write them to a new file outside the repository, read them, and apply
-them yourself from the repository's root:
+To use the edits, write them to a new private file outside the repository, read them, and
+apply them yourself from the repository's root:
 
 ```bash
-syncmill diff <run-id> --stopped 1 > /tmp/unfinished.patch
-git apply --check --whitespace=nowarn /tmp/unfinished.patch
-git apply --whitespace=nowarn /tmp/unfinished.patch
+patch=$(mktemp)
+syncmill diff <run-id> --stopped 1 > "$patch"
+less "$patch"
+git apply --check --whitespace=nowarn "$patch"
+git apply --whitespace=nowarn "$patch"
 ```
 
-This skips the checks `syncmill apply` makes: that your files have not changed since the
-run, and your `[gate]` commands.
+This skips the check `syncmill apply` makes that your files have not changed since the run,
+and the `[gate]` commands that `syncmill apply --verify` runs.
 
 - The diff holds every file Git does not ignore, including temporary ones the agent had
   not removed yet. Check it for secrets before you share it.
@@ -1521,7 +1523,8 @@ run, and your `[gate]` commands.
   includes the edits of the run it continued if those were still waiting to be applied,
   so apply one or the other, not both.
 - It is removed with the failed run, by `runs prune` or the `[runs] keep_last` limit.
-- If the edits cannot be saved as a diff (for example, over 32 MiB), the message gives the
+- If the edits cannot be saved as a diff (over 32 MiB, or the agent created a Git
+  repository inside yours), the message gives the
   path of the kept workspace instead.
 - Edits are still lost when another agent finished the task, in `council` and `decompose`,
   and in workflows.

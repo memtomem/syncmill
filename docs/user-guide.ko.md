@@ -1363,16 +1363,18 @@ syncmill diff <run-id> --stopped 1
 ```
 
 끝나지 않은 작업이므로 실행은 여전히 실패이고 `syncmill apply`는 거부합니다. 가져오려면
-저장소 밖의 새 파일에 저장해 내용을 읽어 본 뒤, 저장소 루트에서 직접 적용하세요.
+저장소 밖의 새 임시 파일에 저장해 내용을 읽어 본 뒤, 저장소 루트에서 직접 적용하세요.
 
 ```bash
-syncmill diff <run-id> --stopped 1 > /tmp/unfinished.patch
-git apply --check --whitespace=nowarn /tmp/unfinished.patch
-git apply --whitespace=nowarn /tmp/unfinished.patch
+patch=$(mktemp)
+syncmill diff <run-id> --stopped 1 > "$patch"
+less "$patch"
+git apply --check --whitespace=nowarn "$patch"
+git apply --whitespace=nowarn "$patch"
 ```
 
-이렇게 하면 `syncmill apply`가 하는 확인, 즉 실행 뒤에 파일이 바뀌지 않았는지와 `[gate]`
-명령을 건너뜁니다.
+이렇게 하면 실행 뒤에 파일이 바뀌지 않았는지 보는 `syncmill apply`의 확인과,
+`syncmill apply --verify`가 실행하는 `[gate]` 명령을 건너뜁니다.
 
 - Git이 무시하지 않는 파일은 모두 들어갑니다. 에이전트가 아직 지우지 않은 임시 파일도
   포함되니, 공유하기 전에 비밀 값이 없는지 확인하세요.
@@ -1380,7 +1382,8 @@ git apply --whitespace=nowarn /tmp/unfinished.patch
   이어서 실행한 원래 실행의 수정이 아직 적용 대기 중이었다면 그 내용도 들어 있으니, 둘 중
   하나만 적용하세요.
 - 실패한 실행과 함께 지워집니다(`runs prune` 또는 `[runs] keep_last` 한도).
-- diff로 저장할 수 없으면(예: 32 MiB 초과) 메시지가 대신 남겨 둔 작업 폴더의 경로를 알려
+- diff로 저장할 수 없으면(32 MiB를 넘거나 에이전트가 저장소 안에 또 다른 Git 저장소를
+  만든 경우 등) 메시지가 대신 남겨 둔 작업 폴더의 경로를 알려
   줍니다.
 - 다른 에이전트가 작업을 끝낸 경우, `council`과 `decompose`, 워크플로에서는 지금도
   사라집니다.
