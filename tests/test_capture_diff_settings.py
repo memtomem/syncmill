@@ -131,13 +131,29 @@ def test_a_nested_repository_stays_visible(edited, isolated_home, setting):
     assert "new file mode 160000" in changes.patch
 
 
-@pytest.mark.parametrize("setting", ["diff.external", "color.ui", "textconv"])
-def test_the_judge_reads_the_real_diff(edited, isolated_home, setting):
+def _expected_excerpt(work: Path) -> str:
+    _git(work, "add", "-A")
+    return (
+        _git(work, "diff", "--cached", "--stat", "HEAD")
+        + _git(work, "diff", "--cached", "HEAD")
+    ).decode()
+
+
+@pytest.mark.parametrize("setting", [None, "diff.external", "color.ui", "textconv"])
+def test_the_judge_reads_the_stat_and_the_diff_once(edited, isolated_home, setting):
     _, work = edited
-    default = _git_diff_excerpt(work)
-    assert "+line seven" in default
-    (isolated_home / ".gitconfig").write_text(SPOILING[setting])
-    assert _git_diff_excerpt(work) == default
+    expected = _expected_excerpt(work)
+    assert expected.count("+line seven") == 1
+    if setting:
+        (isolated_home / ".gitconfig").write_text(SPOILING[setting])
+    assert _git_diff_excerpt(work) == expected
+
+
+def test_a_diff_variable_does_not_change_what_the_judge_reads(edited, monkeypatch):
+    _, work = edited
+    expected = _expected_excerpt(work)
+    monkeypatch.setenv("GIT_DIFF_OPTS", "-u0")
+    assert _git_diff_excerpt(work) == expected
 
 
 @pytest.mark.parametrize("setting", ["diff.external", "color.ui", "diff.noprefix"])

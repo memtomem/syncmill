@@ -66,11 +66,11 @@ from syncmill.worktree import (
     capture_changes,
     Worktree,
     WorktreePool,
-    PatchCaptureError,
     WorkspaceError,
     capture_repository_snapshot,
     cleanup_worktree,
     fingerprint_matches,
+    holds_patch,
     like_stored,
     rebuild_worktree,
     repository_fingerprint,
@@ -5721,24 +5721,17 @@ class RoomCoordinator:
         failure propagates to the round's recovery path, so a tree that may hold
         something else is never reused.
         """
-        try:
-            if worktree.git_dir is None:
-                raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
-            unchanged = capture_changes(
-                worktree.path, worktree.base_commit, git_dir=worktree.git_dir
-            ).patch == patch
-        except PatchCaptureError:
-            unchanged = False
-        if unchanged:
+        if worktree.git_dir is None:
+            raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
+        data = patch.encode("utf-8", errors="surrogateescape")
+        if holds_patch(worktree, data):
             return
         control_repo = next(
             Path(value["control_repo"])
             for value in workspaces
             if value["member_id"] == member_id
         )
-        rebuild_worktree(
-            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape")
-        )
+        rebuild_worktree(control_repo, worktree, data)
         self.store.record_event(
             room_id,
             "workspace.rebuilt",

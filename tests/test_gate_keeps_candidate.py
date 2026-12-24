@@ -488,12 +488,19 @@ def test_rebuild_leaves_the_checkout_and_no_scratch_when_the_patch_will_not_appl
     assert "linked-branch" in branches
 
 
-def test_rebuild_refuses_a_patch_that_does_not_reproduce_itself(git_repo, tmp_path):
+def test_rebuild_refuses_a_patch_that_does_not_reproduce_its_tree(git_repo, tmp_path):
     worktree, base = _linked_worktree(git_repo, tmp_path)
-    (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
-    patch = capture_changes(worktree.path, base, git_dir=worktree.git_dir).patch
-    # Applies cleanly, but capture would not produce these bytes.
-    altered = ("# a leading comment git apply ignores\n" + patch).encode()
+    # Applies cleanly, but leaves an empty directory: a patch holds only the
+    # commit id of a nested repository.
+    altered = (
+        "diff --git a/nested b/nested\n"
+        "new file mode 160000\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/nested\n"
+        "@@ -0,0 +1 @@\n"
+        "+Subproject commit " + "1" * 40 + "\n"
+    ).encode()
     (worktree.path / "not-in-the-patch.txt").write_text("kept\n", encoding="utf-8")
 
     with pytest.raises(WorkspaceError, match="does not reproduce"):

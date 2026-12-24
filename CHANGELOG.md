@@ -160,10 +160,12 @@ All notable changes to SyncMill are documented here.
   `diff.context = 0`, a diff driver's `textconv` or `command`, or
   `GIT_EXTERNAL_DIFF` / `GIT_DIFF_OPTS` set, the run ended `Completed` but
   stored a patch `syncmill apply` could not use, after its worktree was
-  removed. `diff.ignoreSubmodules = all` hid a Git repository the agent had
-  created. Patches are now captured the same way whatever these settings say,
+  removed. `diff.ignoreSubmodules = all` left a Git repository the agent had
+  created out of the patch; it now appears there as it does by default, as a
+  commit id without its files. Patches are now captured the same way whatever these settings say,
   and a `judge` selection reads the same diff. With Git's defaults the patch
-  is unchanged. Patches stored before this fix are not repaired.
+  is unchanged. An unusable patch stored before this fix is not repaired; a
+  room candidate stored under other settings can still be repaired from.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.

@@ -301,6 +301,32 @@ def test_a_tree_that_matches_its_parent_is_kept_with_its_ignored_files(make):
     assert room.events("workspace.rebuilt") == []
 
 
+@pytest.mark.parametrize("leftover", [False, True], ids=["same-tree", "changed-tree"])
+def test_a_patch_stored_under_other_diff_settings_can_be_repaired(
+    make, monkeypatch, leftover
+):
+    """A release before #334 stored the patch as the user's ``diff.*`` shaped it."""
+
+    def old_argv(*args):
+        return ["git", "diff", "--src-prefix=x/", "--dst-prefix=y/", "-U9",
+                *(arg for arg in args if arg != "-U3")]
+
+    room = make(Member("claude"))
+    with monkeypatch.context() as patched:
+        patched.setattr("syncmill.worktree.git_diff_argv", old_argv)
+        room.round()
+    parent = room.candidate("claude")
+    if leftover:
+        (room.worktree("claude") / "leftover.txt").write_text("x\n", encoding="utf-8")
+
+    _, state = room.repair(parent["id"])
+
+    assert state["state"] != "recovery_required"
+    assert room.candidate("claude")["round_number"] == 2
+    assert not (room.worktree("claude") / "leftover.txt").exists()
+    assert len(room.events("workspace.rebuilt")) == int(leftover)
+
+
 def test_a_failed_attempts_changes_are_gone_when_the_repair_is_retried(make):
     seen = {}
     room_box = {}

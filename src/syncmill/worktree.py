@@ -152,15 +152,16 @@ def git_diff_argv(*args: str) -> list[str]:
     text conversion or colors leave a patch that cannot be applied, and
     ``diff.ignoreSubmodules`` hides a nested repository. Each option here undoes
     one such setting, and with Git's defaults the output is the same bytes as
-    without them. ``GIT_DIFF_OPTS`` beats ``-U``, so a caller that needs an
-    applicable patch must also drop it from the environment.
+    without them. A caller that reads hunks also passes ``-U3``: it cannot
+    be here because it turns ``--stat`` into a full diff. ``GIT_DIFF_OPTS`` beats
+    ``-U``; :func:`pinned_git_env` drops it.
 
     Not for :func:`repository_fingerprint`, whose output is a persisted contract.
     """
     return [
         "git", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=none", "--submodule=short",
-        "--src-prefix=a/", "--dst-prefix=b/", "-U3", "-O/dev/null", *args,
+        "--src-prefix=a/", "--dst-prefix=b/", "-O/dev/null", *args,
     ]
 
 
@@ -257,8 +258,11 @@ def pinned_git_env(
     ``GIT_WORK_TREE`` are set after the ambient routing variables are stripped,
     so Git never reads the worktree's own ``.git`` file. ``None`` keeps ordinary
     discovery: only the legacy in-repo worktrees, which have no control side.
+
+    ``GIT_DIFF_OPTS`` is dropped: it overrides a diff's own ``-U`` option.
     """
     env = isolated_git_env(overrides)
+    env.pop("GIT_DIFF_OPTS", None)
     if git_dir is not None:
         env["GIT_DIR"] = str(git_dir)
         env["GIT_WORK_TREE"] = str(workdir)
@@ -277,7 +281,6 @@ def capture_changes(
                 workdir, git_dir, {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             )
 
-            env.pop("GIT_DIFF_OPTS", None)
 
             def run(*argv: str) -> bytes:
                 proc = _run_git(
@@ -295,7 +298,7 @@ def capture_changes(
             run("git", "read-tree", base)
             run("git", "add", "-A")
             names = run(*git_diff_argv("--cached", "--name-only", "-z", base))
-            patch = run(*git_diff_argv("--cached", "--binary", base)).decode(
+            patch = run(*git_diff_argv("-U3", "--cached", "--binary", base)).decode(
                 "utf-8", errors="surrogateescape"
             )
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))
@@ -306,6 +309,41 @@ def capture_changes(
         raise
     except Exception as exc:
         raise PatchCaptureError(f"patch capture failed: {exc}") from exc
+
+
+def holds_patch(worktree: Worktree, patch: bytes) -> bool:
+    """Whether the worktree holds what ``patch`` makes of its base commit.
+
+    Compares trees, not patch text: the same change has other bytes in a patch
+    stored under other diff settings, by an older version for one (#334). False
+    also when Git fails, or when the patch holds a nested repository's commit
+    without its files. Uses private indexes; the worktree is not changed.
+    """
+    trees = []
+    with tempfile.TemporaryDirectory(prefix="syncmill-holds-") as directory:
+        for name, fill, data in (
+            ("live", ["git", "add", "-A"], None),
+            ("patched", git_apply_argv("--cached") if patch else None, patch),
+        ):
+            env = pinned_git_env(
+                worktree.path, worktree.git_dir,
+                {"GIT_INDEX_FILE": str(Path(directory) / name)},
+            )
+            for argv, stdin in (
+                (["git", "read-tree", worktree.base_commit or "HEAD"], None),
+                (fill, data),
+                (["git", "write-tree"], None),
+            ):
+                if argv is None:  # an empty patch: the base tree itself
+                    continue
+                proc = _run_git(
+                    argv, cwd=str(worktree.path), env=env, input=stdin,
+                    capture_output=True, timeout=120.0,
+                )
+                if proc.returncode != 0:
+                    return False
+            trees.append(proc.stdout)
+    return trees[0] == trees[1]
 
 
 #: The version new root records are stamped with (#262). A record keeps the
@@ -737,10 +775,7 @@ def _checkout_from_patch(
 
 def _checkout_verified(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
     _checkout_from_patch(control_repo, worktree, patch)
-    rebuilt = capture_changes(
-        worktree.path, worktree.base_commit, git_dir=worktree.git_dir
-    ).patch
-    if rebuilt.encode("utf-8", errors="surrogateescape") != patch:
+    if not holds_patch(worktree, patch):
         raise WorkspaceError(f"worktree {worktree.path} does not reproduce its patch")
 
 

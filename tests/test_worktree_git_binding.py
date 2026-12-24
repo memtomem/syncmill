@@ -230,7 +230,8 @@ def test_excerpt_never_runs_programs_from_a_planted_gitdir(tmp_path, git_repo, s
     assert _fired(marker) == []
     assert excerpt is not None and "work.txt" in excerpt
     _git_diff_excerpt(worktree.path, base, git_dir=None)
-    assert {"fsmonitor", "filter", "extdiff"} <= set(_fired(marker))
+    # Not "extdiff": the excerpt never runs an external diff program (#334).
+    assert {"fsmonitor", "filter"} <= set(_fired(marker))
 
 
 def test_isolated_checkpoint_never_runs_programs_from_a_planted_gitdir(

@@ -474,7 +474,7 @@ def _git_diff_excerpt(
             stat_text += _EXCERPT_TRUNCATION_MARKER + "\n"
         diff_budget = max(1, max_bytes - len(stat_bytes))
         head = _git_stdout_head(
-            git_diff_argv("--cached", base), workdir, diff_budget,
+            git_diff_argv("-U3", "--cached", base), workdir, diff_budget,
             git_dir=git_dir,
         )
         if head is None:
