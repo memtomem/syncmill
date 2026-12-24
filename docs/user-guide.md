@@ -236,6 +236,78 @@ syncmill still keeps the target repository isolated:
   --workspace isolated` for a persistent project-scoped worktree whose patch is
   checkpointed and reviewed before application.
 
+### What each agent may do in its worktree
+
+Isolation decides *where* an agent works. What it may do there is decided by each
+CLI's own approval model, and the three are not the same:
+
+| Agent | How syncmill runs it | What that means |
+|-------|----------------------|-----------------|
+| Codex | `sandbox_mode="workspace-write"`, `approval_policy="never"` | Codex's own sandbox lets it write in its worktree without asking. |
+| Kimi Code | `--prompt` mode | Kimi approves its own tool calls in that mode. |
+| Claude Code | no permission flag, unless you set one | Your Claude Code settings decide. |
+
+The last row is the one that surprises people. With Claude Code settings that allow
+nothing extra, a non-interactive claude is denied its file edits — and that need not
+fail the run. Measured with Claude Code 2.1.354 and no user-level settings: the
+`Write`, `Edit` and a `python3 -c …` call were all denied, claude explained what it
+would have written, and the exit code was 0. syncmill then reports `Completed` with
+no `Files changed` line. (In the same setup with `--max-turns 2`, the run ended at
+its turn limit and failed instead.)
+
+syncmill tells you when that happened. After the agent's text, the result names the
+tool calls Claude Code reported as denied, and adds a second line when no patch was
+captured and one of them was an edit:
+
+```text
+[syncmill] claude reported 3 denied tool calls: Bash 1, Edit 1, Write 1.
+[syncmill] No patch was captured from this run. If it is not set yet, permission_mode = "acceptEdits" under [claude] in syncmill.toml (or SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits) lets Claude Code accept file changes inside a run's working directory.
+```
+
+You have two ways to let claude edit. Allow the tools in Claude Code's own settings,
+which also covers your interactive sessions; or opt in from syncmill, which covers
+only what syncmill runs:
+
+```toml
+[claude]
+permission_mode = "acceptEdits"
+```
+
+At a terminal, `syncmill start` offers to save exactly that after a single-agent run
+that ended this way, then prints the command that runs the task again. `syncmill
+doctor` shows whether it is set, and `start` shows it on the confirmation screen
+before anything runs.
+
+What the setting does and does not do:
+
+- syncmill passes `--permission-mode acceptEdits` to claude on every call it
+  orchestrates: runs, rooms, workflow nodes, `continue`, the judge and the decompose
+  planner. Read-only workflow planning keeps its own `plan` mode. An interactive
+  `session` is not affected.
+- It is Claude Code's mode, not a boundary syncmill enforces. Measured with 2.1.354:
+  it accepted the edit tools and file-system shell commands (`mkdir`, `touch`, a `>`
+  redirect) inside the working directory, and still denied a write outside that
+  directory and a `python3` command. Another version, or a managed policy, can differ.
+- So claude can then write the change but may still be unable to run your tests. A
+  [quality gate](#quality-gates) runs them for you after the agent finishes; or allow
+  the specific commands in Claude Code's settings.
+- A run that did produce a patch still gets the first line when something was denied.
+- `acceptEdits` is the only value syncmill takes; a typo is a config error, not a
+  failed run. The key on `[codex]` or `[kimi_code]` is also a config error: it could
+  not take effect there.
+- It is a project setting, like `[gate] commands`: a `syncmill.toml` you did not write
+  can turn it on, which is why `start` shows it before running.
+- Saving it edits `syncmill.toml`. Unless that file is git-ignored, a run made before
+  the edit can no longer be applied (`apply` refuses a working tree that changed since
+  the run), so apply or discard pending runs first, or set
+  `SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits` in the environment instead.
+
+The lines describe the returned result's own agent call: the winner of the run. When
+every agent failed, each attempt's line in `All agents failed:` names its own denied
+tool calls. Denials in other calls of the same run (a losing candidate, a council
+proposal, a decompose subtask) are not reported, and neither are those of a Room
+candidate or a workflow node.
+
 ### A practical first real-agent run
 
 Start with one forced agent and a short timeout. This proves authentication,
@@ -372,6 +444,7 @@ to an ignored path.
 | The agent fails immediately with auth text | Open that CLI directly and complete login/auth. |
 | The run works in `uv run pytest` but not with a real agent | The tests use fakes; inspect the real CLI, account, network, and provider quota. |
 | `Files changed` is printed but your repo is unchanged | Expected: review the printed run id with `syncmill diff <run-id>`, then use `syncmill apply <run-id>`. |
+| `[claude] Completed`, there is no `Files changed` line, and the result ends with `claude reported … denied tool calls` | Claude Code denied those tool calls. When a file edit is among them, see [What each agent may do in its worktree](#what-each-agent-may-do-in-its-worktree). |
 | A concurrent run is expensive or noisy | Use `--agent <id>` first, then `route`, then `compete`/`council`/`decompose`. |
 
 ---
@@ -1357,6 +1430,7 @@ three for a single invocation.
 | `SYNCMILL_CLAUDE__ENABLED`          | `true`                        | Enable/disable an agent.                                  |
 | `SYNCMILL_CLAUDE__TIMEOUT_SECONDS`  | `300`                         | Per-agent timeout (seconds).                              |
 | `SYNCMILL_CLAUDE__MAX_TURNS`        | `10`                          | Per-agent max turns (honored by `claude` only).          |
+| `SYNCMILL_CLAUDE__PERMISSION_MODE`  | unset                         | `acceptEdits`: pass Claude Code that [permission mode](#what-each-agent-may-do-in-its-worktree) (`claude` only). |
 | `SYNCMILL_COUNCIL__ROUNDS`          | `1`                           | Council critique rounds (≥1).                             |
 | `SYNCMILL_DECOMPOSE__MAX_SUBTASKS`  | `8`                           | Max subtasks the decompose planner may produce (≥1).     |
 | `SYNCMILL_MONITOR__ENABLED`         | `false`                       | Live tmux monitor for concurrent runs.                   |
@@ -1371,7 +1445,8 @@ three for a single invocation.
 | `SYNCMILL_INTEGRATION__TRACE__PROJECT_NAME` | unset                  | Phoenix project; falls back to `PHOENIX_PROJECT_NAME`, then `syncmill`. |
 
 The per-agent sub-configs (`CLAUDE`, `CODEX`, `KIMI_CODE`) all accept `ENABLED`,
-`TIMEOUT_SECONDS`, and `MAX_TURNS`. Note the hyphenated agent id `kimi-code` maps to
+`TIMEOUT_SECONDS`, and `MAX_TURNS`; `PERMISSION_MODE` is accepted for `CLAUDE` only.
+Note the hyphenated agent id `kimi-code` maps to
 the **underscored** env prefix `SYNCMILL_KIMI_CODE__…`.
 
 ### Stream traces to Phoenix
@@ -1461,6 +1536,9 @@ repo_root = "."
 [claude]
 timeout_seconds = 600
 max_turns = 12
+# Optional, claude only: Claude Code's mode for accepting file changes in a run's
+# working directory (see "What each agent may do in its worktree").
+# permission_mode = "acceptEdits"
 
 # Per-agent tables use the FIELD name, so kimi-code is the underscored [kimi_code].
 [kimi_code]

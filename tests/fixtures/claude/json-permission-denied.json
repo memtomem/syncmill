@@ -1,0 +1,141 @@
+{
+  "duration_api_ms": 16499,
+  "stop_reason": "end_turn",
+  "session_id": "99999999-0000-1111-2222-444444444444",
+  "total_cost_usd": 0.30442339999999996,
+  "usage": {
+    "input_tokens": 8,
+    "cache_creation_input_tokens": 15560,
+    "cache_read_input_tokens": 86797,
+    "output_tokens": 951,
+    "output_tokens_details": {
+      "thinking_tokens": 158
+    },
+    "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 15560,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+      {
+        "input_tokens": 2,
+        "output_tokens": 244,
+        "cache_read_input_tokens": 27227,
+        "cache_creation_input_tokens": 356,
+        "cache_creation": {
+          "ephemeral_5m_input_tokens": 0,
+          "ephemeral_1h_input_tokens": 356
+        },
+        "type": "message"
+      }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+  },
+  "modelUsage": {
+    "claude-fable-5-2": {
+      "inputTokens": 8,
+      "outputTokens": 951,
+      "cacheReadInputTokens": 86797,
+      "cacheCreationInputTokens": 15560,
+      "webSearchRequests": 0,
+      "costUSD": 0.30442339999999996,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "thinkingTokens": 158,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 15560,
+      "canonicalModel": "claude-fable-5-2",
+      "provider": "firstParty",
+      "costBasis": "list"
+    }
+  },
+  "permission_denials": [
+    {
+      "tool_name": "Write",
+      "tool_use_id": "toolu_000000000000000000000001",
+      "tool_input": {
+        "file_path": "TOOL-INPUT-BODY-MUST-NOT-LEAK-file_path",
+        "content": "TOOL-INPUT-BODY-MUST-NOT-LEAK-content"
+      }
+    },
+    {
+      "tool_name": "Bash",
+      "tool_use_id": "toolu_000000000000000000000002",
+      "tool_input": {
+        "command": "TOOL-INPUT-BODY-MUST-NOT-LEAK-command",
+        "description": "TOOL-INPUT-BODY-MUST-NOT-LEAK-description"
+      }
+    },
+    {
+      "tool_name": "Edit",
+      "tool_use_id": "toolu_000000000000000000000003",
+      "tool_input": {
+        "file_path": "TOOL-INPUT-BODY-MUST-NOT-LEAK-file_path",
+        "old_string": "TOOL-INPUT-BODY-MUST-NOT-LEAK-old_string",
+        "new_string": "TOOL-INPUT-BODY-MUST-NOT-LEAK-new_string",
+        "replace_all": false
+      }
+    }
+  ],
+  "terminal_reason": "completed",
+  "fast_mode_state": "off",
+  "fast_mode_disabled_reason": "sdk_opt_in_required",
+  "subagent_stats": {
+    "spawned": 0,
+    "requested": {
+      "background": 0,
+      "foreground": 0,
+      "unset": 0
+    },
+    "started_in_background": 0,
+    "max_depth": 0,
+    "spawned_by_subagents": 0,
+    "completed": 0,
+    "failed": 0,
+    "killed": {
+      "parent": 0,
+      "user": 0,
+      "system": 0
+    },
+    "refused": {
+      "depth_limit": 0,
+      "concurrency_limit": 0,
+      "budget": 0
+    },
+    "by_type": {}
+  },
+  "safety_stops": 0,
+  "is_error": false,
+  "num_turns": 5,
+  "subtype": "success",
+  "api_error_status": null,
+  "result": "I couldn't finish this: `mod.py` is unchanged and the check has not been run, because both the file write and the `python3` command were denied permission in this session.",
+  "ttft_ms": 3193,
+  "type": "result",
+  "duration_ms": 16922,
+  "uuid": "aaaaaaaa-0000-1111-2222-444444444444",
+  "tool_calls": {
+    "refused": {
+      "read_only": 0,
+      "sent": 0,
+      "may_change": 3
+    },
+    "not_refused": {
+      "read_only": 1,
+      "sent": 0,
+      "may_change": 0
+    }
+  },
+  "ttft_stream_ms": 2619,
+  "time_to_request_ms": 335,
+  "first_content_frame_ms": 2619,
+  "queued_turn_count": 0,
+  "result_index": 0,
+  "credential_expires_at": "2027-01-01T00:00:00.000Z"
+}

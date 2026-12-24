@@ -25,6 +25,10 @@ from syncmill.platform_support import require_supported_platform
 from syncmill.config import AgentConfig, SyncmillConfig
 from syncmill.git_env import is_git_routing_var
 from syncmill.models import (
+    DENIED_TOOL_MAX_COUNT,
+    DENIED_TOOL_MAX_NAMES,
+    DENIED_TOOL_NAME,
+    DENIED_TOOL_OTHER,
     FailureKind,
     TaskResult,
     TaskStatus,
@@ -871,6 +875,12 @@ class CLIAgent:
         the provider emits none). Overridden per provider; callers guard it."""
         return None
 
+    def _permission_denials_from_output(self, stdout: str) -> dict[str, int] | None:
+        """Tool calls the CLI's own permission system refused in this call, as
+        tool name -> count; ``None`` when it reports none. Override per agent,
+        and only for a shape a real run showed; callers guard it."""
+        return None
+
     def _session_for(self, workdir: Path) -> tuple[str | None, bool, str]:
         state = _PROVIDER_SESSIONS.get()
         key = f"{self._agent_id}\0{workdir.resolve()}"
@@ -951,6 +961,12 @@ class CLIAgent:
             failure_kind = self._classify_failure(stdout, stderr) if is_failed else None
         except Exception:
             failure_kind = None
+        # And for denied tool calls, which a CLI reports on a finished and on a
+        # failed call alike: a line for whoever reads the result, nothing more.
+        try:
+            permission_denials = self._permission_denials_from_output(stdout)
+        except Exception:
+            permission_denials = None
 
         return TaskResult(
             task_id=task_id,
@@ -963,6 +979,7 @@ class CLIAgent:
             tool_telemetry=telemetry,
             usage=usage,
             failure_kind=failure_kind,
+            permission_denials=permission_denials,
         )
 
     def _failure(
@@ -1232,6 +1249,48 @@ def _usage_int(value: object) -> int | None:
 
 # ── Claude Code ──────────────────────────────────────────────────────────
 
+#: Claude Code's tools that write files, as its ``init`` event names them
+#: (2.1.354). A denial of one of them is the cue for naming the
+#: ``acceptEdits`` permission mode to the user. A cue, not a prediction for
+#: any one call: measured, that mode still denied a write outside the working
+#: directory, and it accepted some shell commands that write files.
+CLAUDE_EDIT_TOOLS = frozenset({"Write", "Edit", "NotebookEdit"})
+
+
+def edits_denied(counts: dict[str, int]) -> bool:
+    """True when ``counts`` holds a denial of one of ``CLAUDE_EDIT_TOOLS``."""
+    return not CLAUDE_EDIT_TOOLS.isdisjoint(counts)
+
+
+def _count_denied_tools(denials: object) -> dict[str, int] | None:
+    """Count Claude's ``permission_denials`` records by tool name.
+
+    Each record is ``{tool_name, tool_use_id, tool_input}``. Only the name is
+    read: ``tool_input`` is the file body or the command line. A name outside
+    ``DENIED_TOOL_NAME`` counts under ``DENIED_TOOL_OTHER``, and so does every
+    new name once the record is full. The edit tools always keep their own
+    entry, whatever came before them: readers ask whether an edit was denied.
+    """
+    if not isinstance(denials, list):
+        return None
+    counts: dict[str, int] = {}
+    spare = DENIED_TOOL_MAX_NAMES - len(CLAUDE_EDIT_TOOLS) - 1
+    for denial in denials:
+        name = denial.get("tool_name") if isinstance(denial, dict) else None
+        if not isinstance(name, str) or DENIED_TOOL_NAME.fullmatch(name) is None:
+            name = DENIED_TOOL_OTHER
+        elif (
+            name not in counts
+            and name not in CLAUDE_EDIT_TOOLS
+            and name != DENIED_TOOL_OTHER
+        ):
+            if spare:
+                spare -= 1
+            else:
+                name = DENIED_TOOL_OTHER
+        counts[name] = min(counts.get(name, 0) + 1, DENIED_TOOL_MAX_COUNT)
+    return counts or None
+
 
 class ClaudeAgent(CLIAgent):
     def __init__(self, config: AgentConfig | None = None):
@@ -1256,6 +1315,14 @@ class ClaudeAgent(CLIAgent):
             ),
             *(["--fork-session"] if fork and resume else []),
             *(["--model", selector] if selector else []),
+            # The user's own opt-in ([claude] permission_mode). Read-only
+            # planning names its own mode below, and the CLI takes one: the
+            # configured mode is left out there, never passed beside `plan`.
+            *(
+                ["--permission-mode", self._config.permission_mode]
+                if self._config.permission_mode and not _READ_ONLY_PLANNING.get()
+                else []
+            ),
             *(
                 [
                     "--safe-mode",
@@ -1312,6 +1379,15 @@ class ClaudeAgent(CLIAgent):
                     else None
                 ),
             )
+        return None
+
+    def _permission_denials_from_output(self, stdout: str) -> dict[str, int] | None:
+        # The terminal `result` event lists every tool call Claude Code's
+        # permission system refused. The CLI still exits 0 with is_error false
+        # when the agent gave up and said so, which is why this is read at all.
+        for event in reversed(_claude_events(stdout).events):
+            if event.get("type") == "result":
+                return _count_denied_tools(event.get("permission_denials"))
         return None
 
     def _parse_output(self, stdout: str) -> str:

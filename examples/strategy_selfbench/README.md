@@ -145,8 +145,10 @@ variable that points an agent at its own configuration (`CODEX_HOME`,
 
 A scratch home suits agents that take everything from the environment. A
 developer's usually do not: the CLIs keep a subscription login under the home,
-and Claude Code takes its permission to edit from `~/.claude/settings.json`,
-because syncmill passes it no permission flag. On a scratch home the first
+and Claude Code takes its permission to edit from `~/.claude/settings.json`:
+syncmill passes it a permission mode only when `[claude] permission_mode` is
+set, and a sweep, which drops `SYNCMILL_*` variables and writes no
+`syncmill.toml`, never sets it. On a scratch home the first
 shows as agents that exit as not logged in, and the second as a Claude that
 authenticates with an API key and is then refused every write, so each cell is
 scored `wrong-answer` ("completed without changes"). Neither table says

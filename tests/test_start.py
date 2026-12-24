@@ -8,8 +8,6 @@ Hermetic: agent readiness is a fake, and the `run`/`diff`/`apply` commands that
 
 from __future__ import annotations
 
-import types
-
 import json
 import os
 import subprocess
@@ -20,8 +18,15 @@ from click.testing import CliRunner
 
 import syncmill.cli as cli_module
 from syncmill.cli import AgentReadiness, cli
+from syncmill.config import SyncmillConfig
 from syncmill.start import StartPlan, discover_gate_commands, render_start_plan
-from syncmill.teamfile import set_gate_commands, toml_path
+from syncmill.teamfile import (
+    TeamFileError,
+    claude_permission_mode_in_file,
+    set_claude_permission_mode,
+    set_gate_commands,
+    toml_path,
+)
 
 
 def _ready(*ids, missing=(), logged_out=()):
@@ -186,6 +191,24 @@ def test_interactive_run_saves_the_gate_then_shows_and_applies(monkeypatch, proj
     assert calls["apply"][0]["verify"] is True
 
 
+def test_a_single_agent_run_is_the_route_plan_the_screen_showed(
+    monkeypatch, project, calls
+):
+    # Whatever the configuration names as the default strategy: the screen said
+    # one agent and at most one call, and that is a route run.
+    toml_path().write_text(
+        'default_strategy = "decompose"\ndefault_team = "crew"\n'
+        '[teams.crew]\nagents = ["codex"]\nstrategy = "council"\n'
+    )
+    monkeypatch.setenv("SYNCMILL_MONITOR__ENABLED", "true")
+
+    result = _start(monkeypatch, ["--task", "t", "--yes"], ready=_ready("codex"))
+
+    assert result.exit_code == 0, result.output
+    assert "Agent calls    at most 1 call" in result.output
+    assert [call["strategy"] for call in calls["run"]] == ["route"]
+
+
 def test_a_gate_for_this_run_only_reaches_run_and_apply_but_not_the_file(
     monkeypatch, project, calls
 ):
@@ -231,6 +254,317 @@ def test_declining_the_apply_names_the_command(monkeypatch, project, calls):
     assert "Apply it to your repository? (unverified)" in result.output
     assert "Not applied. Later: syncmill apply RUN-1" in result.output
     assert calls["apply"] == []
+
+
+# ── after a run whose edits Claude Code denied ───────────────────────────
+
+OFFER = "Claude Code denied claude's file edits"
+
+
+def _denied(monkeypatch, denials, *, patch=False):
+    """Make the recorded `run` end as a run with these denied tools would."""
+
+    def fake_run(**kwargs):
+        meta = click.get_current_context().meta
+        meta[cli_module._START_RUN_META] = ("RUN-1", patch)
+        meta[cli_module._START_DENIALS_META] = denials
+
+    monkeypatch.setattr(cli_module.run, "callback", fake_run)
+
+
+def test_a_denied_edit_offers_the_setting_and_names_the_command_to_run_again(
+    monkeypatch, project, calls
+):
+    _denied(monkeypatch, {"Write": 2, "Bash": 1})
+
+    result = _start(
+        monkeypatch, ["--task", "fix the bug", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\ny\n",  # no verification; run; save it
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "There is no change to apply." in result.output
+    # Only the denied edit tools are named: they are the cue for the offer.
+    assert f"{OFFER} (Write 2), and no patch was captured." in result.output
+    assert "unless it is git-ignored, a run made before now can no longer be applied" in (
+        " ".join(result.output.split())
+    )
+    assert f'Saved [claude] permission_mode = "acceptEdits" in {toml_path()}' in result.output
+    assert (
+        "Run the task again to use it: "
+        "syncmill start --task 'fix the bug' -a claude" in result.output
+    )
+    assert claude_permission_mode_in_file(toml_path()) == "acceptEdits"
+    assert calls["diff"] == calls["apply"] == []
+
+
+def test_declining_the_offer_saves_nothing(monkeypatch, project, calls):
+    _denied(monkeypatch, {"Edit": 1})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert OFFER in result.output and "Not saved." in result.output
+    assert not toml_path().exists()
+
+
+def test_without_a_terminal_nothing_is_asked_or_saved(monkeypatch, project, calls):
+    _denied(monkeypatch, {"Write": 1})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude", "--yes"], ready=_ready("claude")
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "There is no change to apply." in result.output
+    assert OFFER not in result.output and not toml_path().exists()
+
+
+@pytest.mark.parametrize(
+    ("agent", "denials"),
+    [
+        ("claude", {"Bash": 3}),  # commands only: no denied edit to point at
+        ("claude", {"mcp__server__tool": 1}),
+        ("claude", None),  # an answer that needed no edit
+        ("claude", {"Write": True}),  # not a record `run` could have left
+        ("codex", {"Write": 1}),  # the setting is claude's
+    ],
+)
+def test_no_offer_unless_claudes_own_edits_were_denied(
+    monkeypatch, project, calls, agent, denials
+):
+    _denied(monkeypatch, denials)
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", agent], ready=_ready("claude", "codex"),
+        interactive=True, input="2\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "There is no change to apply." in result.output
+    assert OFFER not in result.output and not toml_path().exists()
+
+
+def test_a_run_that_left_a_patch_goes_on_to_the_diff_not_the_offer(
+    monkeypatch, project, calls
+):
+    _denied(monkeypatch, {"Write": 1}, patch=True)
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\nn\nn\n",  # run; no diff; no apply
+    )
+
+    assert result.exit_code == 0, result.output
+    assert OFFER not in result.output
+    assert "Not applied. Later: syncmill apply RUN-1" in result.output
+
+
+def test_a_mode_that_is_already_on_is_shown_before_running_and_not_offered_again(
+    monkeypatch, project, calls
+):
+    monkeypatch.setenv("SYNCMILL_CLAUDE__PERMISSION_MODE", "acceptEdits")
+    _denied(monkeypatch, {"Write": 1})  # e.g. a write outside the working directory
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "  Permissions    claude runs with Claude Code's acceptEdits mode "
+        "([claude] permission_mode)" in result.output
+    )
+    assert OFFER not in result.output and not toml_path().exists()
+
+
+def test_a_key_the_file_already_holds_is_not_offered_again(monkeypatch, project, calls):
+    # The environment outranks the file, so the file's value is not in effect.
+    # Saving it a second time could not change that.
+    toml_path().write_text('[claude]\npermission_mode = "acceptEdits"\n')
+    monkeypatch.setenv("SYNCMILL_CLAUDE", '{"permission_mode": null}')
+    before = toml_path().read_text()
+    _denied(monkeypatch, {"Write": 1})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Permissions" not in result.output  # not in effect, so not claimed
+    assert OFFER not in result.output
+    assert toml_path().read_text() == before
+
+
+def test_the_rerun_command_keeps_the_lessons_that_were_held_back(
+    monkeypatch, project, calls
+):
+    _denied(monkeypatch, {"Write": 1})
+
+    result = _start(
+        monkeypatch,
+        ["--task", "t", "-a", "claude", "--skip-lesson", "L-1", "--skip-lesson", "L-2",
+         "--no-lessons"],
+        ready=_ready("claude"), interactive=True, input="2\ny\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    # Without them, copying the command would send lessons this run left out.
+    assert (
+        "Run the task again to use it: syncmill start --task t -a claude "
+        "--skip-lesson L-1 --skip-lesson L-2 --no-lessons" in result.output
+    )
+
+
+def test_a_save_the_environment_overrides_is_reported_as_not_in_effect(
+    monkeypatch, project, calls
+):
+    # An explicit null in the environment outranks the file, which holds no key
+    # yet: the save succeeds and changes nothing, so no rerun is suggested.
+    monkeypatch.setenv("SYNCMILL_CLAUDE", '{"permission_mode": null}')
+    _denied(monkeypatch, {"Write": 1})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert claude_permission_mode_in_file(toml_path()) == "acceptEdits"
+    assert "It is not in effect: the environment also sets [claude] permission_mode" in (
+        result.output
+    )
+    assert "Run the task again" not in result.output
+
+
+@pytest.mark.parametrize("denials", [{"NotebookEdit": 1}, {"Edit": 2, "Bash": 1}])
+def test_every_edit_tool_is_a_cue_for_the_offer(monkeypatch, project, calls, denials):
+    _denied(monkeypatch, denials)
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert OFFER in result.output and "Bash" not in result.output.split(OFFER)[1]
+
+
+def test_a_refused_save_is_a_clean_error(monkeypatch, project, calls):
+    _denied(monkeypatch, {"Write": 1})
+
+    def refuse(path, mode):
+        raise TeamFileError("cannot write the config")
+
+    monkeypatch.setattr(cli_module, "set_claude_permission_mode", refuse)
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
+        interactive=True, input="2\ny\ny\n",
+    )
+
+    assert result.exit_code == 1
+    assert "Error: cannot write the config" in result.output
+    assert "Run the task again" not in result.output
+
+
+def test_the_permission_line_is_only_for_a_plan_that_runs_claude():
+    def screen(agents, mode):
+        return render_start_plan(StartPlan(
+            mode="single", agents=agents, timeouts=(300,) * len(agents), max_calls=1,
+            gate_commands=(), gate_scope="none", repository="/r", dirty=0, memory="/m",
+            claude_permission_mode=mode,
+        ))
+
+    line = (
+        "  Permissions    claude runs with Claude Code's acceptEdits mode "
+        "([claude] permission_mode)"
+    )
+    shown = screen(("claude",), "acceptEdits").splitlines()
+    assert shown[2] == "  Agents         claude (timeout 5 min)" and shown[3] == line
+    assert "Permissions" not in screen(("claude",), None)
+    assert "Permissions" not in screen(("codex",), "acceptEdits")
+
+
+# ── saving the setting ───────────────────────────────────────────────────
+
+
+def test_set_claude_permission_mode_keeps_comments_and_other_settings(tmp_path):
+    path = tmp_path / "syncmill.toml"
+    path.write_text("# my config\n[claude]\n# keep me\nmax_turns = 12\n")
+
+    set_claude_permission_mode(path, "acceptEdits")
+
+    text = path.read_text()
+    assert "# my config" in text and "# keep me" in text and "max_turns = 12" in text
+    assert 'permission_mode = "acceptEdits"' in text
+    fresh = tmp_path / "new.toml"
+    set_claude_permission_mode(fresh, "acceptEdits")
+    assert fresh.read_text().strip() == '[claude]\npermission_mode = "acceptEdits"'
+
+
+def test_set_claude_permission_mode_never_replaces_another_value(tmp_path):
+    path = tmp_path / "syncmill.toml"
+    path.write_text('[claude]\npermission_mode = "somethingElse"\n')
+    before = path.read_text()
+
+    with pytest.raises(TeamFileError, match="already sets"):
+        set_claude_permission_mode(path, "acceptEdits")
+    assert path.read_text() == before
+
+    same = tmp_path / "same.toml"
+    same.write_text('[claude]\npermission_mode = "acceptEdits"\n')
+    set_claude_permission_mode(same, "acceptEdits")  # the same value: nothing to refuse
+    assert claude_permission_mode_in_file(same) == "acceptEdits"
+
+
+def test_set_claude_permission_mode_never_replaces_a_symlinked_config(tmp_path):
+    # The write replaces the path itself: a link to a shared config would
+    # become a private copy of it.
+    shared = tmp_path / "shared.toml"
+    shared.write_text("# shared by several checkouts\n[claude]\nmax_turns = 12\n")
+    link = tmp_path / "syncmill.toml"
+    link.symlink_to(shared)
+
+    with pytest.raises(TeamFileError, match="is a symbolic link"):
+        set_claude_permission_mode(link, "acceptEdits")
+
+    assert link.is_symlink() and link.resolve() == shared.resolve()
+    assert shared.read_text() == "# shared by several checkouts\n[claude]\nmax_turns = 12\n"
+
+
+def test_the_files_own_permission_mode_is_read_without_the_environment(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SYNCMILL_CLAUDE__PERMISSION_MODE", "acceptEdits")
+    assert claude_permission_mode_in_file(tmp_path / "absent.toml") is None
+
+    no_table = tmp_path / "scalar.toml"
+    no_table.write_text("claude = 3\n")
+    assert claude_permission_mode_in_file(no_table) is None
+
+    no_key = tmp_path / "no-key.toml"
+    no_key.write_text("[claude]\nmax_turns = 12\n")
+    assert claude_permission_mode_in_file(no_key) is None
+
+    broken = tmp_path / "broken.toml"
+    broken.write_text("[claude\n")
+    with pytest.raises(TeamFileError, match="cannot parse"):
+        claude_permission_mode_in_file(broken)
+
+
+def test_init_force_keeps_a_saved_permission_mode(git_repo):
+    from syncmill.project import initialize_project
+
+    set_claude_permission_mode(git_repo / "syncmill.toml", "acceptEdits")
+
+    initialize_project(git_repo, force=True)
+
+    assert claude_permission_mode_in_file(git_repo / "syncmill.toml") == "acceptEdits"
 
 
 # ── pure helpers ─────────────────────────────────────────────────────────
@@ -380,7 +714,7 @@ def room(monkeypatch, calls):
     """A fake coordinator plus recorders for the room commands `start` invokes."""
     state = {"created": [], "rounds": [], "doc": _doc(
         ("CAND-A", "codex", "passed", True), ("CAND-B", "claude", "passed", True),
-    ), "create_error": None, "selected": []}
+    ), "create_error": None, "selected": [], "config": SyncmillConfig()}
 
     class Coordinator:
         store = object()
@@ -405,8 +739,12 @@ def room(monkeypatch, calls):
         def close(self):
             pass
 
-    no_board = types.SimpleNamespace(board=types.SimpleNamespace(enabled=False))
-    monkeypatch.setattr(cli_module, "_room_coordinator", lambda repo: (repo, no_board, Coordinator()))
+    # A real config (board off by default): `start` also holds the round to
+    # the permission mode its screen showed.
+    monkeypatch.setattr(
+        cli_module, "_room_coordinator",
+        lambda repo: (repo, state["config"], Coordinator()),
+    )
     monkeypatch.setattr(cli_module, "build_room_comparison", lambda *a, **k: "comparison")
     monkeypatch.setattr(cli_module, "comparison_to_dict", lambda comparison: state["doc"])
     for name in ("diff", "select", "apply"):
@@ -415,6 +753,45 @@ def room(monkeypatch, calls):
     monkeypatch.setattr(cli_module.room_select, "callback", lambda **k: calls["room_select"].append(k))
     monkeypatch.setattr(cli_module.room_apply, "callback", lambda **k: calls["room_apply"].append(k))
     return state
+
+
+def test_a_comparison_starts_nothing_when_the_permission_mode_changed_after_the_screen(
+    monkeypatch, project, calls, room
+):
+    # The coordinator is built from a config loaded after the screen. One that
+    # gives claude another mode than the screen showed creates no room.
+    monkeypatch.setenv("SYNCMILL_ROOMS__ENABLED", "true")
+    room["config"] = SyncmillConfig(claude={"permission_mode": "acceptEdits"})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "codex", "-a", "claude", "--yes"],
+        ready=_ready("codex", "claude"),
+    )
+
+    assert result.exit_code == 1
+    assert "Permissions" not in result.output  # the screen showed no mode
+    assert cli_module._PERMISSION_CHANGED in " ".join(result.output.split())
+    assert room["created"] == [] and room["rounds"] == []
+
+
+def test_a_comparison_whose_permission_mode_is_as_shown_runs(
+    monkeypatch, project, calls, room
+):
+    monkeypatch.setenv("SYNCMILL_ROOMS__ENABLED", "true")
+    monkeypatch.setenv("SYNCMILL_CLAUDE__PERMISSION_MODE", "acceptEdits")
+    room["config"] = SyncmillConfig(claude={"permission_mode": "acceptEdits"})
+
+    result = _start(
+        monkeypatch, ["--task", "t", "-a", "codex", "-a", "claude", "--yes"],
+        ready=_ready("codex", "claude"),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "  Permissions    claude runs with Claude Code's acceptEdits mode "
+        "([claude] permission_mode)" in result.output
+    )
+    assert room["rounds"] == [("ROOM-1", None)]
 
 
 def test_compare_without_a_terminal_shows_candidates_and_the_commands(

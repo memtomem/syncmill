@@ -65,6 +65,12 @@ class AgentConfig(BaseModel):
     # Combined raw stdout + stderr per provider invocation.
     output_max_bytes: int = Field(default=32 * 1024 * 1024, ge=1)
     workflow_env_allowlist: list[str] = Field(default_factory=list, max_length=ENV_ALLOWLIST_MAX_NAMES)
+    # Claude only (``SyncmillConfig`` refuses it on the other agents' tables):
+    # passed to the claude CLI as ``--permission-mode``. None, the default,
+    # passes no mode, and Claude Code's own settings decide what a
+    # non-interactive claude may do. One accepted value, so a typo fails here
+    # instead of failing every claude attempt at launch.
+    permission_mode: Literal["acceptEdits"] | None = None
 
     @field_validator("workflow_env_allowlist")
     @classmethod
@@ -1094,6 +1100,18 @@ class SyncmillConfig(BaseSettings):
             and not self.integration.report.enabled
         ):
             raise ValueError("toolgraph strict mode requires integration.report.enabled=true")
+        return self
+
+    @model_validator(mode="after")
+    def _permission_mode_is_claude_only(self) -> "SyncmillConfig":
+        """``permission_mode`` names a mode of the claude CLI. On another
+        agent's table it could never take effect, and a setting about
+        permissions that silently does nothing is worse than an error."""
+        for table in ("codex", "kimi_code"):
+            if getattr(self, table).permission_mode is not None:
+                raise ValueError(
+                    f"[{table}] permission_mode has no effect: only [claude] takes one"
+                )
         return self
 
     @model_validator(mode="after")

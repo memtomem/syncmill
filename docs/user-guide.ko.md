@@ -255,6 +255,75 @@ quota, 그리고 해당 CLI의 비대화형 승인 정책이 적용될 수 있�
   수정이 실제 로컬 파일에 바로 생깁니다. 코드 작업은 영속 격리 worktree를 쓰는
   `session open --workspace isolated`가 더 안전합니다.
 
+### 에이전트가 워크트리 안에서 할 수 있는 일
+
+격리는 에이전트가 **어디서** 일하는지를 정해요. 그 안에서 **무엇을 해도 되는지**는
+각 CLI의 승인 방식이 정하는데, 셋이 서로 다릅니다.
+
+| 에이전트 | syncmill이 실행하는 방식 | 뜻 |
+|----------|--------------------------|----|
+| Codex | `sandbox_mode="workspace-write"`, `approval_policy="never"` | Codex 자체 샌드박스가 묻지 않고 워크트리 안에 쓰게 해 줍니다. |
+| Kimi Code | `--prompt` 모드 | 이 모드에서는 Kimi가 자기 도구 호출을 스스로 승인합니다. |
+| Claude Code | 따로 설정하지 않으면 권한 플래그 없음 | 내 Claude Code 설정이 정합니다. |
+
+처음 쓰는 분이 가장 놀라는 곳이 마지막 줄이에요. Claude Code 설정에 추가로 허용한 것이
+없으면, 비대화형으로 실행된 claude는 파일 수정을 거부당합니다. 그런데 그렇다고 실행이
+꼭 실패로 끝나지는 않아요. Claude Code 2.1.354에서 사용자 설정 없이 측정했을 때 `Write`,
+`Edit`, `python3 -c …` 호출이 모두 거부됐고, claude는 쓰려던 내용을 설명한 뒤 종료 코드
+0으로 끝났습니다. 이때 syncmill은 `Completed`라고 보고하고 `Files changed` 줄은 나오지
+않습니다. (같은 조건에서 `--max-turns 2`로 실행했을 때는 턴 한도에서 끝나 실패로
+처리됐어요.)
+
+이럴 때 syncmill이 알려 줍니다. 에이전트 출력 뒤에, Claude Code가 거부했다고 보고한 도구
+호출을 한 줄로 적고, 패치가 없으면서 그중에 편집 도구가 있으면 한 줄을 더 붙여요.
+
+```text
+[syncmill] claude reported 3 denied tool calls: Bash 1, Edit 1, Write 1.
+[syncmill] No patch was captured from this run. If it is not set yet, permission_mode = "acceptEdits" under [claude] in syncmill.toml (or SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits) lets Claude Code accept file changes inside a run's working directory.
+```
+
+claude가 수정할 수 있게 하는 방법은 두 가지예요. Claude Code 자체 설정에서 도구를
+허용하면 내 대화형 세션에도 똑같이 적용됩니다. syncmill에서 켜면 syncmill이 실행하는
+호출에만 적용돼요.
+
+```toml
+[claude]
+permission_mode = "acceptEdits"
+```
+
+터미널에서 `syncmill start`를 쓰면, 단일 에이전트 실행이 이렇게 끝났을 때 바로 이 설정을
+저장할지 물어보고 작업을 다시 실행하는 명령을 보여 줍니다. `syncmill doctor`는 설정
+여부를 보여 주고, `start`는 실행 전 확인 화면에 이 설정을 표시해요.
+
+이 설정이 하는 일과 하지 않는 일:
+
+- syncmill이 직접 실행하는 모든 claude 호출에 `--permission-mode acceptEdits`를 넘깁니다.
+  run, room, 워크플로우 노드, `continue`, judge, decompose 플래너가 해당돼요. 읽기 전용
+  워크플로우 계획 단계는 원래 쓰던 `plan` 모드를 그대로 씁니다. 대화형 `session`에는
+  영향이 없습니다.
+- Claude Code의 모드이지 syncmill이 강제하는 경계가 아닙니다. 2.1.354에서 측정한 결과,
+  작업 디렉터리 안에서는 편집 도구와 파일 시스템 셸 명령(`mkdir`, `touch`, `>` 리다이렉트)이
+  허용됐고, 그 디렉터리 밖에 쓰기와 `python3` 명령은 여전히 거부됐어요. 다른 버전이나
+  관리자 정책에서는 다를 수 있습니다.
+- 그래서 claude가 코드는 고칠 수 있어도 테스트는 여전히 못 돌릴 수 있어요.
+  [품질 게이트](#한-단계-더-선택-기능)를 설정하면 에이전트가 끝난 뒤 syncmill이 대신
+  돌려 줍니다. 아니면 필요한 명령만 Claude Code 설정에서 허용하세요.
+- 패치가 만들어진 실행에서도 거부된 호출이 있으면 첫 줄은 나옵니다.
+- 받는 값은 `acceptEdits` 하나뿐입니다. 오타는 실행 실패가 아니라 설정 오류로 바로
+  알려 줘요. `[codex]`나 `[kimi_code]`에 적어도 설정 오류입니다. 거기서는 효과가 없기
+  때문이에요.
+- `[gate] commands`처럼 프로젝트 설정입니다. 내가 쓰지 않은 `syncmill.toml`이 이 설정을
+  켜 둘 수 있어요. 그래서 `start`가 실행 전에 보여 줍니다.
+- 저장하면 `syncmill.toml`이 바뀝니다. 이 파일이 git-ignore 대상이 아니라면, 그 전에
+  만든 실행은 더 이상 적용할 수 없어요(`apply`는 실행 이후 작업 트리가 바뀌면 거부합니다).
+  대기 중인 실행을 먼저 적용하거나 버리고 저장하세요. 파일을 건드리고 싶지 않으면 환경
+  변수 `SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits`를 쓰면 됩니다.
+
+이 안내는 반환된 결과, 즉 그 실행의 우승자가 한 호출만 설명합니다. 모든 에이전트가
+실패했을 때는 `All agents failed:` 아래 각 시도 줄에 그 시도가 거부당한 도구 호출이
+붙습니다. 같은 실행의 다른 호출(탈락한 후보, council 제안, decompose 하위 작업)이나
+Room 후보, 워크플로우 노드의 거부는 보여 주지 않아요.
+
 ### 첫 실제 실행 예시
 
 처음에는 에이전트 하나만 강제로 지정하고 제한 시간을 짧게 잡으세요. 이렇게 하면
@@ -379,6 +448,7 @@ uv run --project "$SYNCMILL_SRC" syncmill run "실패하는 테스트를 고쳐 
 | 에이전트가 인증 메시지와 함께 바로 실패 | 해당 CLI를 직접 열어서 로그인/인증을 끝내세요. |
 | `uv run pytest`는 되는데 실제 에이전트 실행은 실패 | 테스트는 fake를 씁니다. 실제 CLI, 계정, 네트워크, quota를 확인하세요. |
 | `Files changed`는 나오는데 내 폴더는 그대로 | 정상입니다. 출력된 run id로 `syncmill diff <run-id>`를 검토하고 `syncmill apply <run-id>`를 실행하세요. |
+| `[claude] Completed`인데 `Files changed` 줄이 없고, 결과 끝에 `claude reported … denied tool calls`가 나옴 | Claude Code가 그 도구 호출을 거부한 거예요. 그중에 파일 편집이 있으면 [에이전트가 워크트리 안에서 할 수 있는 일](#에이전트가-워크트리-안에서-할-수-있는-일)을 보세요. |
 | 동시 실행이 비싸거나 너무 시끄러움 | 먼저 `--agent <id>`, 그다음 `route`, 마지막으로 `compete`/`council`/`decompose` 순서로 넓히세요. |
 
 ---
@@ -1233,6 +1303,7 @@ Runs 탭의 `k`는 정리를 거치는 SIGINT 중단이고, 10초 뒤에도 끝�
 | `SYNCMILL_CLAUDE__ENABLED`         | `true`                       | 에이전트 켜기/끄기.                            |
 | `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `300`                        | 에이전트 제한 시간(초).                        |
 | `SYNCMILL_CLAUDE__MAX_TURNS`       | `10`                         | 에이전트 최대 턴 수(claude만 적용).            |
+| `SYNCMILL_CLAUDE__PERMISSION_MODE` | 미설정                       | `acceptEdits`: Claude Code에 그 [권한 모드](#에이전트가-워크트리-안에서-할-수-있는-일)를 넘김(claude만 가능). |
 | `SYNCMILL_INTEGRATION__TRACE__ENABLED` | `false`                  | body-free OTLP-JSON trace 파일 생성.             |
 | `SYNCMILL_INTEGRATION__TRACE__EXPORTER` | `file`                   | `otlp-http`면 Phoenix에도 완료 span 전송.       |
 | `SYNCMILL_INTEGRATION__TRACE__ENDPOINT` | 미설정                 | Phoenix endpoint; 없으면 `PHOENIX_COLLECTOR_ENDPOINT`, 그다음 로컬 기본값. |
@@ -1332,6 +1403,8 @@ db_path = "~/.memtomem/memtomem.db"
 
 [claude]
 timeout_seconds = 600
+# 선택(claude 전용): 실행 작업 디렉터리 안의 파일 변경을 Claude Code가 받아들이게 함
+# permission_mode = "acceptEdits"
 
 # 워크보드를 프로젝트에서 항상 켜 두고 싶다면 (기본은 꺼짐):
 [board]

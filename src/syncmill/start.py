@@ -103,6 +103,10 @@ class StartPlan:
     repository: str
     dirty: int  # uncommitted paths included in the starting point
     memory: str
+    # The configured ``[claude] permission_mode``, or None. Shown when claude is
+    # one of ``agents``: the setting can come from the project's own file, so
+    # the screen says it is on before anything runs.
+    claude_permission_mode: str | None = None
 
 
 def _duration(seconds: int) -> str:
@@ -139,10 +143,18 @@ def render_start_plan(plan: StartPlan) -> str:
             "those files before applying can make the apply refuse"
         )
     calls = "call" if plan.max_calls == 1 else "calls"
+    permissions = []
+    if plan.claude_permission_mode and "claude" in plan.agents:
+        permissions.append(
+            "  Permissions    claude runs with Claude Code's "
+            f"{printable_name(plan.claude_permission_mode)} mode "
+            "([claude] permission_mode)"
+        )
     return "\n".join([
         "Before running:",
         f"  Mode           {mode}",
         f"  Agents         {agents}",
+        *permissions,
         f"  Agent calls    at most {plan.max_calls} {calls}",
         f"  Verification   {check}",
         f"  Repository     {repository}",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from uuid import UUID, uuid4
@@ -221,6 +222,47 @@ class GateReport:
         return head
 
 
+# ── Denied tool calls ────────────────────────────────────────────────────
+#
+# A provider CLI can finish normally after its own permission system refused
+# some of the agent's tool calls. Such a refusal is carried as tool name ->
+# count and nothing else: never a tool's input, which is a file body or a
+# command line.
+
+#: The shape a tool name is kept in. A name outside it counts under
+#: ``DENIED_TOOL_OTHER``.
+DENIED_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+DENIED_TOOL_OTHER = "other"
+#: The most names one record holds, ``DENIED_TOOL_OTHER`` included.
+DENIED_TOOL_MAX_NAMES = 24
+DENIED_TOOL_MAX_COUNT = 1_000_000
+
+
+def valid_denial_counts(value: object) -> dict[str, int] | None:
+    """``value`` when it is a usable tool name -> count record, else ``None``.
+
+    The record is printed and is read back from a result.json nothing
+    validates, so a reader takes it through here first: a bounded number of
+    plain names, each with a positive count that is an ``int`` and not a
+    ``bool``.
+    """
+    if not isinstance(value, dict) or not 0 < len(value) <= DENIED_TOOL_MAX_NAMES:
+        return None
+    for name, count in value.items():
+        if not isinstance(name, str) or DENIED_TOOL_NAME.fullmatch(name) is None:
+            return None
+        if isinstance(count, bool) or not isinstance(count, int):
+            return None
+        if not 0 < count <= DENIED_TOOL_MAX_COUNT:
+            return None
+    return value
+
+
+def denial_summary(counts: dict[str, int]) -> str:
+    """``Bash 1, Write 2``: each tool name with its count, in name order."""
+    return ", ".join(f"{name} {count}" for name, count in sorted(counts.items()))
+
+
 @dataclass
 class TaskResult:
     """Outcome of an agent executing a task.
@@ -275,3 +317,9 @@ class TaskResult:
     # Compete chose this winner by priority order alone: no gate ran, at least one
     # other candidate also completed, and no judge verdict decided it. Display only.
     picked_first_completed: bool = False
+    # Tool calls the provider CLI reported as denied in THIS invocation, as tool
+    # name -> count; None when it reported none, or reports nothing of the kind.
+    # Set by the agent from the CLI's own transcript and never from a tool's
+    # input. It describes this one call, not the run: a strategy that builds a
+    # new result from several attempts does not carry it over.
+    permission_denials: dict[str, int] | None = None
