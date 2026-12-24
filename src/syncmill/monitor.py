@@ -42,11 +42,11 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
-from syncmill.agents import stream_to
+from syncmill.agents import edits_denied, stream_to
 from syncmill.command_errors import command_error
 from syncmill.artifacts import printable_name, printable_text
 from syncmill.config import MonitorConfig
-from syncmill.models import TaskResult, TaskStatus
+from syncmill.models import TaskResult, TaskStatus, denial_summary, valid_denial_counts
 from syncmill.terminal import NO_COMMAND, echo, printable_command, secho, shell_arg
 
 # ── Shared: the outer↔inner handshake, tmux plumbing, result hand-off ──────
@@ -181,7 +181,7 @@ def _result_to_json(result: TaskResult) -> dict:
     """The single result.json contract (inner writes / outer reads). Flattens the
     gate verdict to a string + bool — never the ``GateReport`` object — and keeps
     only what the OUTER needs to reproduce the CLI's result display."""
-    return {
+    data = {
         "status": str(result.status),
         "agent_id": result.agent_id,
         "output": result.output,
@@ -198,6 +198,11 @@ def _result_to_json(result: TaskResult) -> dict:
         # (json escapes any surrogateescape'd non-UTF-8 bytes losslessly).
         "patch": result.patch,
     }
+    # Tool name -> count, never a tool's input. Left out when there is none,
+    # so a result with no denied call serialises byte for byte as it did.
+    if result.permission_denials is not None:
+        data["permission_denials"] = result.permission_denials
+    return data
 
 
 def write_result(run_dir: str | Path, result: TaskResult) -> None:
@@ -254,6 +259,42 @@ _FIRST_COMPLETED_NOTICE = (
     "[syncmill] With no gate, the winner is the first completed candidate in "
     "priority order, not the result of a comparison."
 )
+# Printed without knowing the configuration (a monitored OUTER cannot see the
+# INNER's), so it has to be true whether or not the mode is already set.
+_NO_PATCH_NOTICE = (
+    "[syncmill] No patch was captured from this run. If it is not set yet, "
+    'permission_mode = "acceptEdits" under [claude] in syncmill.toml (or '
+    "SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits) lets Claude Code accept file "
+    "changes inside a run's working directory."
+)
+
+
+def _denial_notices(data: dict) -> list[str]:
+    """What to say about the tool calls the agent's CLI reported as denied.
+
+    One line whenever there are any, for a completed or a failed result. A
+    second one, naming the permission mode, only when claude finished, no
+    patch was captured and an edit tool was among the denials. Anything else
+    gets the first line alone: with no denied edit there is nothing to say
+    the mode is what was missing.
+    """
+    counts = valid_denial_counts(data.get("permission_denials"))
+    if counts is None:
+        return []
+    total = sum(counts.values())
+    agent = printable_name(str(data.get("agent_id")))
+    lines = [
+        f"[syncmill] {agent} reported {total} denied tool "
+        f"{'call' if total == 1 else 'calls'}: {denial_summary(counts)}."
+    ]
+    if (
+        data.get("status") == str(TaskStatus.COMPLETED)
+        and not data.get("patch")
+        and data.get("agent_id") == "claude"
+        and edits_denied(counts)
+    ):
+        lines.append(_NO_PATCH_NOTICE)
+    return lines
 
 
 def render_result(data: dict) -> int:
@@ -281,6 +322,10 @@ def render_result(data: dict) -> int:
             echo(f"[syncmill] Files changed: {names}")
         echo()
         echo(printable_text(str(data.get("output") or "")))
+        # After the agent's own text, which can be long: this is what explains
+        # a result that changed nothing, so it must not scroll away above it.
+        for line in _denial_notices(data):
+            secho(line, fg="yellow")
         return 0
     secho("[syncmill] Failed", fg="red")
     if data.get("error"):
@@ -290,6 +335,8 @@ def render_result(data: dict) -> int:
     hint = _FAILURE_HINTS.get(kind) if isinstance(kind, str) else None
     if hint is not None:
         secho(f"[syncmill] {hint}", fg="yellow")
+    for line in _denial_notices(data):
+        secho(line, fg="yellow")
     return 1
 
 

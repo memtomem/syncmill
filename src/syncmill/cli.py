@@ -25,7 +25,12 @@ from pydantic import ValidationError
 
 from syncmill import __version__
 from syncmill.platform_support import UnsupportedPlatformError, require_supported_platform
-from syncmill.agents import _AGENT_CONSTRUCTORS, AgentRegistry
+from syncmill.agents import (
+    _AGENT_CONSTRUCTORS,
+    CLAUDE_EDIT_TOOLS,
+    AgentRegistry,
+    edits_denied,
+)
 from syncmill.command_errors import command_error
 from syncmill.artifacts import (
     ApplyReconciliation,
@@ -69,7 +74,7 @@ from syncmill.model_routing import (
     render_banner,
 )
 from syncmill.matcher import build_matcher
-from syncmill.models import Task, TaskStatus
+from syncmill.models import Task, TaskStatus, denial_summary, valid_denial_counts
 from syncmill.isolated_session import IsolatedSessionError, IsolatedSessionStore
 from syncmill.planning import build_run_plan
 from syncmill.monitor import (
@@ -171,11 +176,13 @@ from syncmill.supervisor import Supervisor, _matched_order
 from syncmill.teamfile import (
     TeamFileError,
     build_team,
+    claude_permission_mode_in_file,
     config_write_lock,
     file_team_names,
     parse_capability_specs,
     render_team,
     save_team,
+    set_claude_accept_edits,
     set_default_team,
     set_gate_commands,
     set_rooms_enabled,
@@ -687,7 +694,7 @@ def feature_status_lines(config: SyncmillConfig) -> list[str]:
     gate = config.gate.commands
     report = config.integration.report
     board = config.board
-    return [
+    lines = [
         (
             f"Quality gate: on ({_shown('; '.join(gate))})"
             if gate
@@ -707,6 +714,21 @@ def feature_status_lines(config: SyncmillConfig) -> list[str]:
             "or [board] enabled = true"
         ),
     ]
+    # What is CONFIGURED for claude, in this config's own lineup (a team
+    # overlay is not applied here). Whether claude may then edit is Claude
+    # Code's decision and is not probed.
+    if "claude" in config.agent_priority and config.claude.enabled:
+        mode = config.claude.permission_mode
+        lines.append(
+            f"Claude permission mode: {mode} ([claude] permission_mode) — passed "
+            "to claude on every orchestrated call except read-only workflow planning"
+            if mode
+            else "Claude permission mode: not set — Claude Code's own settings "
+            "decide what claude may do; to let it accept file changes in a run's "
+            'working directory, set permission_mode = "acceptEdits" under [claude] '
+            "in syncmill.toml"
+        )
+    return lines
 
 
 @cli.command()
@@ -818,6 +840,26 @@ def doctor(repo: Path, strict: bool) -> None:
 
 
 _START_RUN_META = "syncmill.start.run"
+# The same handoff, for the tool calls the run's result reported as denied
+# (tool name -> count, or None). Its own key: the tuple above keeps its shape.
+_START_DENIALS_META = "syncmill.start.denials"
+# What `start`'s confirmation screen said about claude's permission mode, as a
+# 1-tuple so that "not set" is something to hold a run to as well. `run` and the
+# comparison load their own configuration after the screen; one that says
+# something else starts nothing.
+_START_PERMISSION_META = "syncmill.start.permission"
+_PERMISSION_CHANGED = (
+    "[claude] permission_mode changed after start showed what would run, so "
+    "nothing was started. Run start again to see the current settings."
+)
+
+
+def _hold_to_shown_permission(config: SyncmillConfig) -> None:
+    """Refuse when ``config`` gives claude another permission mode than the
+    one `start` showed. A no-op outside `start`."""
+    shown = click.get_current_context().meta.get(_START_PERMISSION_META)
+    if shown is not None and config.agent_config("claude").permission_mode != shown[0]:
+        raise click.ClickException(_PERMISSION_CHANGED)
 _PROJECT_STEPS = """\
 On your own project (run inside its Git repository):
   syncmill init                              # set up syncmill
@@ -905,6 +947,76 @@ def _choose_gate(
         "Use it for future runs too? (saves [gate] commands in syncmill.toml)", default=True
     )
     return [command], "config" if save else "this run", save
+
+
+def _offer_claude_edits(
+    config: SyncmillConfig,
+    agent_id: str,
+    task: str,
+    denials: object,
+    *,
+    skip_lesson: tuple[str, ...] = (),
+    no_lessons: bool = False,
+) -> None:
+    """After a single-agent claude run that left no patch and whose edit tools
+    Claude Code denied: offer to save the permission mode that accepts them,
+    then name the command that runs the task again.
+
+    Nothing is run again from here. The next `start` builds its confirmation
+    screen from the configuration as it then is, with the mode on it.
+    """
+    counts = valid_denial_counts(denials)
+    if agent_id != "claude" or counts is None or not edits_denied(counts):
+        return
+    if config.agent_config("claude").permission_mode is not None:
+        return  # already on: what was denied is something the mode does not accept
+    path = toml_path()
+    try:
+        in_file = claude_permission_mode_in_file(path)
+    except TeamFileError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if in_file is not None:
+        # The file holds a value that is not the one in effect: the environment
+        # outranks the file. Saving it again could not change that.
+        return
+    denied = denial_summary(
+        {name: count for name, count in counts.items() if name in CLAUDE_EDIT_TOOLS}
+    )
+    if not click.confirm(
+        f"Claude Code denied claude's file edits ({denied}), and no patch was captured.\n"
+        f'Save permission_mode = "acceptEdits" under [claude] in {_shown(path)}?\n'
+        "With it Claude Code accepts file edits, and file-system shell commands "
+        "such as mkdir, inside a run's working directory. Saving changes that "
+        "file: unless it is git-ignored, a run made before now can no longer be "
+        "applied.",
+        default=False,
+    ):
+        echo("Not saved.")
+        return
+    try:
+        set_claude_accept_edits(path)
+    except TeamFileError as exc:
+        raise click.ClickException(str(exc)) from exc
+    echo(f'Saved [claude] permission_mode = "acceptEdits" in {_shown(path)}')
+    if _load_run_config(None).agent_config("claude").permission_mode != "acceptEdits":
+        # The file is not the last word: the environment outranks it, and an
+        # explicit null there (SYNCMILL_CLAUDE as JSON) keeps the mode off.
+        echo(
+            "It is not in effect: the environment also sets [claude] "
+            "permission_mode, and the environment outranks the file."
+        )
+        return
+    # The command a rerun needs, with the choices this run was given: leaving
+    # out --skip-lesson or --no-lessons would send lessons that were held back.
+    options: list[str] = ["--task", task, "-a", "claude"]
+    for lesson_id in skip_lesson:
+        options += ["--skip-lesson", lesson_id]
+    if no_lessons:
+        options.append("--no-lessons")
+    echo(
+        "Run the task again to use it: "
+        + printable_command("syncmill", "start", options=options)
+    )
 
 
 def _start_project(
@@ -1047,6 +1159,7 @@ def _start_project(
         repository=_shown(repo_path),
         dirty=dirty,
         memory=_shown(memory_dir),
+        claude_permission_mode=config.agent_config("claude").permission_mode,
     )
     echo(render_start_plan(plan))
     if dry_run:
@@ -1074,6 +1187,7 @@ def _start_project(
             raise click.ClickException(str(exc)) from exc
         echo(f"Turned Rooms on in {_shown(toml_path())}")
 
+    ctx.meta[_START_PERMISSION_META] = (plan.claude_permission_mode,)
     run_gate = gate if scope == "this run" else None
     if mode == "compare":
         with _gate_for_this_run(run_gate):
@@ -1082,10 +1196,16 @@ def _start_project(
                            no_lessons=no_lessons)
         return
     ctx.meta.pop(_START_RUN_META, None)
+    ctx.meta.pop(_START_DENIALS_META, None)
     with _gate_for_this_run(run_gate):
+        # route, explicitly: the screen above promised one agent and at most
+        # one call. Left to the configured default, a council or decompose
+        # would make several, and a concurrent strategy under a configured
+        # monitor would hand the run to another process, which reloads the
+        # configuration and never hands a result back here.
         ctx.invoke(
             run, prompt=task, prompt_file=None, agent=chosen[0], exclude=(),
-            timeout=None, repo=None, capability=(), strategy=None, team=None,
+            timeout=None, repo=None, capability=(), strategy="route", team=None,
             monitor=False, emit_patch=None, dry_run=False, selection=None,
             no_continue=False, difficulty=None, skip_lesson=skip_lesson,
             no_lessons=no_lessons,
@@ -1093,6 +1213,11 @@ def _start_project(
     made = ctx.meta.get(_START_RUN_META)
     if made is None or not made[1]:
         echo("There is no change to apply.")
+        if made is not None and interactive:
+            _offer_claude_edits(
+                config, chosen[0], task, ctx.meta.get(_START_DENIALS_META),
+                skip_lesson=skip_lesson, no_lessons=no_lessons,
+            )
         return
     run_id = made[0]
     if not interactive:
@@ -1126,6 +1251,7 @@ def _start_compare(
 
     _, config, coordinator = _room_coordinator(Path("."))
     try:
+        _hold_to_shown_permission(config)
         room = coordinator.create(task, agents)
         room_id = room["id"]
         lessons = _show_round_lessons(
@@ -5244,6 +5370,7 @@ def run(
     # flags on top (each only when actually passed) — so `--repo` left unset lets
     # repo_root come from the file/env instead of clobbering it with the default.
     config = _load_run_config(repo)
+    _hold_to_shown_permission(config)
     if repo:  # ignore an empty `-r ""` like exclude/capability do, so it falls
         # back to repo_root from the file/env, not cwd. EXPANDED: consumers
         # below `.resolve()` without `.expanduser()`, so a quoted `~/work/app`
@@ -5522,6 +5649,9 @@ def run(
             # run it just made; Click shares `meta` with the invoking context.
             click.get_current_context().meta[_START_RUN_META] = (
                 str(result.run_id), bool(result.patch)
+            )
+            click.get_current_context().meta[_START_DENIALS_META] = (
+                result.permission_denials
             )
             echo(f"[syncmill] run: {_shown(result.run_id)}")
             echo(f"[syncmill] artifact: {_shown(artifact_path)}")

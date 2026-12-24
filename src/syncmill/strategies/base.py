@@ -38,7 +38,14 @@ from syncmill.breaker import CircuitBreaker
 from syncmill.config import SyncmillConfig
 from syncmill.gates import QualityGate
 from syncmill.memory import SyncmillMemory
-from syncmill.models import GateReport, Task, TaskResult, TaskStatus, ToolOutcome
+from syncmill.models import (
+    GateReport,
+    Task,
+    TaskResult,
+    TaskStatus,
+    ToolOutcome,
+    denial_summary,
+)
 from syncmill.monitor import Monitor
 from syncmill.tracer import SpanRecord, Tracer
 from syncmill.worktree import (
@@ -888,6 +895,17 @@ def _no_stages_failure(task: Task) -> TaskResult:
     )
 
 
+def _failure_reason(result: TaskResult) -> str:
+    """One failed attempt's reason, as a failure built from several attempts
+    quotes it. That failure is a new result and does not carry the attempt's
+    ``permission_denials``, so the tool calls its CLI reported as denied are
+    named here, beside the attempt they belong to."""
+    reason = result.error or f"exit_code={result.exit_code}"
+    if result.permission_denials:
+        reason += f" (denied tool calls: {denial_summary(result.permission_denials)})"
+    return reason
+
+
 def _aggregate_failure(
     task: Task, errors: list[TaskResult], *, duration_seconds: float | None = None
 ) -> TaskResult:
@@ -900,8 +918,7 @@ def _aggregate_failure(
     """
     lines = []
     for e in errors:
-        reason = e.error or f"exit_code={e.exit_code}"
-        lines.append(f"  [{e.agent_id}] {reason}")
+        lines.append(f"  [{e.agent_id}] {_failure_reason(e)}")
     combined_error = "All agents failed:\n" + "\n".join(lines)
 
     if duration_seconds is None:

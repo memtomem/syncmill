@@ -188,6 +188,46 @@ def set_rooms_enabled(path: Path) -> None:
     _set_table_key(path, "rooms", "enabled", True)
 
 
+def claude_permission_mode_in_file(path: Path) -> object:
+    """What ``path`` itself says for ``[claude] permission_mode``, or ``None``
+    when it says nothing (a missing file, table or key).
+
+    The FILE's value, not the resolved one: the environment outranks the file,
+    so the two can differ, and `start` must not offer to save a key the file
+    already holds. Raises ``TeamFileError`` when the file cannot be read."""
+    section = load_document(path).get("claude")
+    if not isinstance(section, (Table, dict)):
+        return None
+    return section.get("permission_mode")
+
+
+def set_claude_accept_edits(path: Path) -> None:
+    """Upsert ``[claude] permission_mode = "acceptEdits"`` — what `start` saves
+    after a yes. The value is fixed: it is the only one the config accepts, and
+    any other would leave a file no command can load.
+
+    Refuses when the file already holds another value. The yes was given for
+    the file as `start` read it, and that file may have changed since; the
+    check runs under the same lock as the write.
+
+    Refuses a symbolic link as well. The write replaces ``path`` itself, so a
+    link to a shared config would become a private copy of it, holding a
+    permission setting nobody gave that shared file. Raises ``TeamFileError``."""
+    with config_write_lock(path):
+        if path.is_symlink():
+            raise TeamFileError(
+                f"{path} is a symbolic link; set [claude] permission_mode in the "
+                "file it points to"
+            )
+        existing = claude_permission_mode_in_file(path)
+        if existing is not None and existing != "acceptEdits":
+            raise TeamFileError(
+                f"{path} already sets [claude] permission_mode to {existing!r}; "
+                "it was left as it is"
+            )
+        _set_table_key(path, "claude", "permission_mode", "acceptEdits")
+
+
 def toml_path() -> Path:
     """The file every helper reads and writes — derived from
     ``SyncmillConfig.model_config["toml_file"]`` so the write path is

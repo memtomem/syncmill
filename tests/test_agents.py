@@ -493,6 +493,80 @@ def test_claude_capture_switches_to_stream_json():
         ]
 
 
+# ── [claude] permission_mode → --permission-mode ────────────────────────
+
+
+def _accepting() -> ClaudeAgent:
+    return ClaudeAgent(AgentConfig(max_turns=3, permission_mode="acceptEdits"))
+
+
+def test_permission_mode_fresh_argv_exact():
+    assert _accepting()._build_command("P") == [
+        "claude", "-p", "P", "--output-format", "json", "--max-turns", "3",
+        "--permission-mode", "acceptEdits",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("session", "session_argv"),
+    [
+        (("sess-1", False, False), ["--session-id", "sess-1"]),
+        (("sess-1", True, False), ["--resume", "sess-1"]),
+        (("sess-1", True, True), ["--resume", "sess-1", "--fork-session"]),
+    ],
+)
+def test_permission_mode_follows_the_session_and_model_flags(session, session_argv):
+    token = A._ACTIVE_PROVIDER_SESSION.set(session)
+    try:
+        assert _accepting()._build_command("P") == [
+            "claude", "-p", "P", "--output-format", "json", "--max-turns", "3",
+            *session_argv, "--permission-mode", "acceptEdits",
+        ]
+        with model_routing_scope({"claude": "c-model"}):
+            assert _accepting()._build_command("P") == [
+                "claude", "-p", "P", "--output-format", "json", "--max-turns", "3",
+                *session_argv, "--model", "c-model",
+                "--permission-mode", "acceptEdits",
+            ]
+    finally:
+        A._ACTIVE_PROVIDER_SESSION.reset(token)
+
+
+def test_permission_mode_with_tool_capture_and_in_a_workflow_worker():
+    with capture_tool_calls(True):
+        assert _accepting()._build_command("P") == [
+            "claude", "-p", "P", "--output-format", "stream-json", "--verbose",
+            "--max-turns", "3", "--permission-mode", "acceptEdits",
+        ]
+    with workflow_worker_scope(1024):
+        assert _accepting()._build_command("P") == [
+            "claude", "-p", "P", "--output-format", "json", "--max-turns", "3",
+            "--permission-mode", "acceptEdits", "--disallowedTools", "Agent",
+        ]
+
+
+def test_read_only_planning_never_gets_the_configured_mode():
+    # The CLI takes one mode. Planning names `plan`; the opt-in is left out.
+    with read_only_planning_scope():
+        command = _accepting()._build_command("P")
+    assert command == [
+        "claude", "-p", "P", "--output-format", "json", "--max-turns", "3",
+        "--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep",
+        "--disallowedTools", "Agent",
+    ]
+    assert command.count("--permission-mode") == 1
+    # ...and the opt-in is back once planning is over.
+    assert "acceptEdits" in _accepting()._build_command("P")
+
+
+def test_the_other_agents_never_take_a_permission_mode():
+    # AgentConfig is shared, the flag is claude's (SyncmillConfig refuses the
+    # key on their tables; this is the agent-level backstop).
+    setting = AgentConfig(permission_mode="acceptEdits")
+    assert "--permission-mode" not in CodexAgent(setting)._build_command("P")
+    assert "--permission-mode" not in KimiCodeAgent(setting)._build_command("P")
+
+
 # ── model routing scope → provider model flags (§6 argv table) ──────────
 
 

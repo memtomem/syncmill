@@ -96,6 +96,14 @@ uv sync --project "$SYNCMILL_SRC" --extra phoenix
   - `kimi` ([Kimi Code](https://moonshotai.github.io/kimi-code/) — agent id `kimi-code`)
   A missing or unauthenticated agent simply fails and the next one in priority
   order runs (see [fallback](#how-it-works)).
+  What an agent may do in its worktree is its own CLI's decision. syncmill runs
+  Codex with `sandbox_mode="workspace-write"`, and Kimi Code approves its own
+  tool calls in `--prompt` mode, but Claude Code gets no permission flag unless
+  you set one: with Claude Code settings that allow nothing extra, claude can end
+  normally without changing a file. The result then names the tool calls Claude
+  Code reported as denied, and `permission_mode = "acceptEdits"` under `[claude]` lets it
+  accept file changes in a run's working directory — see
+  [What each agent may do in its worktree](https://github.com/memtomem/syncmill/blob/main/docs/user-guide.md#what-each-agent-may-do-in-its-worktree).
 - **memtomem embedding backend** (optional but recommended) — memtomem needs a
   working embedding backend for shared memory. syncmill installs
   `memtomem[onnx,korean]`, so the local **ONNX** provider (fastembed, e.g.
@@ -373,11 +381,13 @@ Neither is exhaustive — the field definitions in `src/syncmill/config.py` are.
 | `SYNCMILL_CLAUDE__ENABLED` | `true` | Enable/disable an agent |
 | `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `300` | Per-agent timeout |
 | `SYNCMILL_CLAUDE__MAX_TURNS` | `10` | Per-agent max turns |
+| `SYNCMILL_CLAUDE__PERMISSION_MODE` | unset | `acceptEdits`: pass Claude Code that permission mode (claude only) |
 
 (`CLAUDE`, `CODEX`, `KIMI_CODE` sub-configs all accept `ENABLED`,
 `TIMEOUT_SECONDS`, `MAX_TURNS`. The hyphenated agent id `kimi-code` maps to the
 `KIMI_CODE` env prefix, e.g. `SYNCMILL_KIMI_CODE__TIMEOUT_SECONDS`; `MAX_TURNS`
-is only honored by `claude`.)
+is only honored by `claude`, and `PERMISSION_MODE` is accepted for `claude`
+only.)
 
 ### `syncmill.toml`
 
@@ -413,6 +423,9 @@ db_path = "~/.memtomem/memtomem.db"
 [claude]
 timeout_seconds = 600
 max_turns = 12
+# Optional, claude only: Claude Code's mode for accepting file changes in a
+# run's working directory. Unset, Claude Code's own settings decide.
+# permission_mode = "acceptEdits"
 
 # Per-agent tables use the FIELD name — so kimi-code is the underscored
 # [kimi_code], matching the SYNCMILL_KIMI_CODE__ env prefix.

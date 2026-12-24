@@ -6,6 +6,31 @@ All notable changes to SyncMill are documented here.
 
 ### Added
 
+- A result now says when the agent's CLI reported denied tool calls. Claude
+  Code exits normally after its permission system refused the agent's edits,
+  so a claude run with Claude Code settings that allow nothing extra used to
+  print a green `Completed` with no patch and no reason. `run`, `continue`, a
+  single `board run` and a monitored run now end with
+  `[syncmill] claude reported 3 denied tool calls: Bash 1, Edit 1, Write 1.`,
+  and, for a completed claude result with no patch and an edit tool among the
+  denials, a second line naming the setting below. The counts are tool names
+  and numbers. The lines describe the returned result's own call. When every
+  agent failed, each attempt's line in `All agents failed:` names its own
+  denied calls. A Room candidate and a workflow node do not get these lines.
+- `[claude] permission_mode = "acceptEdits"` (or
+  `SYNCMILL_CLAUDE__PERMISSION_MODE`) passes `--permission-mode acceptEdits`
+  to every claude call syncmill orchestrates, except read-only workflow
+  planning. It is opt-in and the only accepted value; unset, nothing changes.
+  It is Claude Code's mode, not a boundary syncmill enforces: with Claude
+  Code 2.1.354 it accepted edits and file-system shell commands inside the
+  working directory and still denied a write outside it and a `python3`
+  command. The key is a config error on `[codex]` and `[kimi_code]`.
+- At a terminal, `syncmill start` offers to save that setting after a
+  single-agent claude run that left no patch because its edits were denied,
+  then prints the command that runs the task again. Its confirmation screen
+  shows the mode when it is set, and `start` starts nothing when the
+  configured mode changed after that screen was shown. `syncmill doctor` shows
+  whether the mode is set.
 - A Claude Code plugin, `syncmill@syncmill` (`/plugin marketplace add
   memtomem/syncmill`). Its one skill, `/syncmill:trial`, runs the offline
   walkthrough through a pinned `uvx --from syncmill==0.3.0 syncmill start
@@ -118,6 +143,12 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `syncmill start`'s single-agent run now uses the route strategy its
+  confirmation screen describes. It used to run the configured default
+  strategy (or the default team's), so a council or decompose default made
+  several agent calls behind a screen that said "at most 1 call", and a
+  concurrent default under a configured monitor moved the run into tmux,
+  after which `start` could offer neither the diff nor the apply.
 - A detached worker that dies right after it was started no longer gets a success
   message (#281). `apply --detach`, `room apply --detach` and detached `workflow run`
   / `workflow resume` wait up to 10 seconds for the job's manager to come up, and

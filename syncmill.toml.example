@@ -143,6 +143,17 @@ enabled = true
 timeout_seconds = 300
 output_max_bytes = 33554432  # 32 MiB
 max_turns = 10
+# Claude only, optional. syncmill passes Claude Code no permission mode by
+# default, so your Claude Code settings decide what a non-interactive claude
+# may do; with settings that allow nothing extra it is denied its edits and
+# can end without a patch. "acceptEdits" is the one value accepted here. It
+# is Claude Code's mode, not a boundary syncmill enforces. Measured with
+# Claude Code 2.1.354: file edits and file-system shell commands (mkdir,
+# touch, a redirect) were accepted inside a run's working directory; a write
+# outside it and a python3 command were still denied. The key is refused on
+# [codex] and [kimi_code].
+# Env: SYNCMILL_CLAUDE__PERMISSION_MODE.
+# permission_mode = "acceptEdits"
 
 [codex]
 workflow_env_allowlist = []

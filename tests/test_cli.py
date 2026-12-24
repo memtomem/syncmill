@@ -3752,6 +3752,61 @@ def test_doctor_shows_on_features_with_their_settings(monkeypatch, runner, tmp_p
     assert not (tmp_path / "b.db").exists()  # read-only: the board is not opened
 
 
+def test_doctor_says_what_is_configured_for_claudes_permissions(
+    monkeypatch, runner, tmp_path
+):
+    found = {"claude": "/bin/claude", "codex": None, "kimi": None}
+    _patch_doctor_runtime(monkeypatch, tmp_path, found=found, auth_ready={"claude": True})
+
+    unset = runner.invoke(cli, ["doctor"])
+
+    assert unset.exit_code == 0, unset.output
+    assert (
+        "Claude permission mode: not set — Claude Code's own settings decide what "
+        "claude may do; to let it accept file changes in a run's working directory, "
+        'set permission_mode = "acceptEdits" under [claude] in syncmill.toml'
+    ) in unset.output
+    assert unset.output.rstrip().endswith("Ready.")  # a statement, not a problem
+
+    _patch_doctor_runtime(
+        monkeypatch, tmp_path, found=found, auth_ready={"claude": True},
+        config=SyncmillConfig(
+            agent_priority=["claude"], claude={"permission_mode": "acceptEdits"}
+        ),
+    )
+    on = runner.invoke(cli, ["doctor", "--strict"])
+
+    assert on.exit_code == 0, on.output
+    assert (
+        "Claude permission mode: acceptEdits ([claude] permission_mode) — passed to "
+        "claude on every orchestrated call except read-only workflow planning"
+    ) in on.output
+    assert "not set" not in on.output
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"agent_priority": ["codex"]},  # claude is not in this config's lineup
+        {"agent_priority": ["claude", "codex"], "claude": {"enabled": False}},
+    ],
+)
+def test_doctor_says_nothing_about_claudes_permissions_when_claude_does_not_run(
+    monkeypatch, runner, tmp_path, config_kwargs
+):
+    _patch_doctor_runtime(
+        monkeypatch, tmp_path,
+        found={"claude": "/bin/claude", "codex": "/bin/codex"},
+        auth_ready={"claude": True, "codex": True},
+        config=SyncmillConfig(**config_kwargs),
+    )
+
+    result = runner.invoke(cli, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "Claude permission mode" not in result.output
+
+
 def test_agent_readiness_judges_each_priority_entry(monkeypatch, tmp_path):
     from syncmill.cli import agent_readiness
 

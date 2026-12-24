@@ -20,6 +20,7 @@ from syncmill.strategies.base import (
     _breaker_runnable,
     _collect_files_changed,
     _enrich_prompt,
+    _failure_reason,
     _handoff_item,
     _gate_accepts,
     _gate_span,
@@ -213,7 +214,7 @@ def _pipeline_failure(
 ) -> TaskResult:
     """Build the failure result for a broken pipeline stage."""
     failed = results[-1]
-    reason = failed.error or f"exit_code={failed.exit_code}"
+    reason = _failure_reason(failed)
     return TaskResult(
         task_id=task.id,
         agent_id=failed.agent_id,

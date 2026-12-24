@@ -553,6 +553,10 @@ def test_every_bound_field_changes_the_token(make):
     room.coordinator.config.claude.timeout_seconds += 1
     tokens["agent settings"] = _token_of(room, parent)
     room.coordinator.config.claude.timeout_seconds -= 1
+    # What claude may do is part of what a preview shows will run.
+    room.coordinator.config.claude.permission_mode = "acceptEdits"
+    tokens["permission mode"] = _token_of(room, parent)
+    room.coordinator.config.claude.permission_mode = None
     room.coordinator.config.gate.commands = ["true"]
     tokens["gate"] = _token_of(room, parent)
     room.coordinator.config.gate.commands = []

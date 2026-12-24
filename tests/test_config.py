@@ -267,6 +267,56 @@ def test_agent_config_unknown_returns_default():
     assert cfg.enabled is True
 
 
+# ── [claude] permission_mode ─────────────────────────────────────────────
+
+
+def test_claude_permission_mode_is_unset_by_default_and_takes_the_one_value(monkeypatch):
+    assert SyncmillConfig().claude.permission_mode is None
+    assert AgentConfig().permission_mode is None
+    set_by_kwarg = SyncmillConfig(claude={"permission_mode": "acceptEdits"})
+    assert set_by_kwarg.claude.permission_mode == "acceptEdits"
+
+    monkeypatch.setenv("SYNCMILL_CLAUDE__PERMISSION_MODE", "acceptEdits")
+    assert SyncmillConfig().claude.permission_mode == "acceptEdits"
+
+
+@pytest.mark.parametrize(
+    "value", ["acceptedits", "bypassPermissions", "auto", "plan", "manual", "", "  "]
+)
+def test_any_other_permission_mode_is_refused_at_load(value):
+    # A typo must fail here: at the CLI it would fail every claude attempt and,
+    # under route, fall back to the next agent without a word.
+    with pytest.raises(ValidationError):
+        SyncmillConfig(claude={"permission_mode": value})
+
+
+def test_an_empty_environment_value_is_refused_not_read_as_unset(monkeypatch):
+    monkeypatch.setenv("SYNCMILL_CLAUDE__PERMISSION_MODE", "")
+    with pytest.raises(ValidationError):
+        SyncmillConfig()
+
+
+@pytest.mark.parametrize("table", ["codex", "kimi_code"])
+def test_permission_mode_on_another_agents_table_is_refused(table):
+    with pytest.raises(ValidationError, match=r"only \[claude\] takes one"):
+        SyncmillConfig(**{table: {"permission_mode": "acceptEdits"}})
+
+
+def test_permission_mode_is_read_from_the_file(tmp_path, monkeypatch):
+    _use_toml(tmp_path, monkeypatch, '[claude]\npermission_mode = "acceptEdits"\n')
+    assert SyncmillConfig().claude.permission_mode == "acceptEdits"
+
+
+def test_the_environment_outranks_the_file_even_with_an_explicit_null(
+    tmp_path, monkeypatch
+):
+    # The ordinary source order (env > toml), stated here because `start` must
+    # not offer to save a key the file already holds: see test_start.py.
+    _use_toml(tmp_path, monkeypatch, '[claude]\npermission_mode = "acceptEdits"\n')
+    monkeypatch.setenv("SYNCMILL_CLAUDE", '{"permission_mode": null}')
+    assert SyncmillConfig().claude.permission_mode is None
+
+
 # ── syncmill.toml (#11) ────────────────────────────────────────────────────
 
 

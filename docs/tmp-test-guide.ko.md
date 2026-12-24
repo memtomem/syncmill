@@ -201,6 +201,34 @@ sm run \
 
 성공 출력의 `[syncmill] run:` 뒤 UUID를 복사합니다.
 
+출력 끝에 아래와 같은 두 줄이 나오고 `[syncmill] review:` 줄이 없다면, Claude Code가
+파일 쓰기를 거부한 것입니다. 내 Claude Code 설정에 추가로 허용한 것이 없을 때 생기는
+일이고, 실행은 `Completed`로 끝나지만 패치가 없습니다(거부된 도구와 횟수는 실행마다
+다를 수 있어요).
+
+```text
+[syncmill] claude reported 1 denied tool call: Write 1.
+[syncmill] No patch was captured from this run. If it is not set yet, permission_mode = "acceptEdits" under [claude] in syncmill.toml (or SYNCMILL_CLAUDE__PERMISSION_MODE=acceptEdits) lets Claude Code accept file changes inside a run's working directory.
+```
+
+이 시험에서는 `syncmill.toml` 끝에 다음을 추가해 커밋한 뒤 같은 `sm run`을 다시
+실행하세요. `sm`은 주변의 `SYNCMILL_*` 변수를 지우므로, 환경 변수가 아니라 파일에
+적습니다.
+
+```toml
+[claude]
+permission_mode = "acceptEdits"
+```
+
+```bash
+git add syncmill.toml
+git commit -m "let Claude Code accept edits in run worktrees"
+```
+
+이 설정이 무엇을 허용하는지는 사용자 가이드의
+[에이전트가 워크트리 안에서 할 수 있는 일](user-guide.ko.md#에이전트가-워크트리-안에서-할-수-있는-일)을
+보세요.
+
 ```bash
 export RUN_ID="<Claude run UUID>"
 sm diff "$RUN_ID"
