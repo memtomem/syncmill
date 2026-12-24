@@ -189,7 +189,7 @@ class StartPlan:
     gate_problems: tuple[str, ...] = ()
 
 
-def _duration(seconds: int) -> str:
+def format_duration(seconds: int) -> str:
     if seconds % 3600 == 0:
         return f"{seconds // 3600} h"
     if seconds % 60 == 0:
@@ -204,7 +204,7 @@ def render_start_plan(plan: StartPlan) -> str:
     else:
         mode = f"compare {len(plan.agents)} candidates (Room), then pick one to apply"
     agents = ", ".join(
-        f"{printable_name(aid)} (timeout {_duration(t)})"
+        f"{printable_name(aid)} (timeout {format_duration(t)})"
         for aid, t in zip(plan.agents, plan.timeouts)
     )
     if plan.gate_commands:

@@ -6,6 +6,15 @@ All notable changes to SyncMill are documented here.
 
 ### Added
 
+- `run`, `continue` and `start`'s single-agent run now say what is happening
+  (#171). With the `route` and `pipeline` strategies a line on stderr names
+  each agent as it starts, with its time limit, and an agent skipped because
+  its circuit breaker is open. When `route` moves on to the next agent, a line
+  quotes the start of the previous agent's error or gate verdict; before, a
+  fallback was not shown at all. After a Ctrl-C they say that nothing was
+  applied to the checkout, where the agents' working copies are and which
+  `syncmill recover --discard` command deletes them. stdout, exit codes and
+  what is kept do not change. `board run` and Rooms are unchanged.
 - A result now says when the agent's CLI reported denied tool calls. Claude
   Code exits normally after its permission system refused the agent's edits,
   so a claude run with Claude Code settings that allow nothing extra used to

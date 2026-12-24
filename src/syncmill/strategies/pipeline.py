@@ -21,10 +21,12 @@ from syncmill.strategies.base import (
     _collect_files_changed,
     _enrich_prompt,
     _failure_reason,
-    _handoff_item,
     _gate_accepts,
     _gate_span,
+    _handoff_item,
     _no_stages_failure,
+    _progress_skipped,
+    _progress_started,
     _trace_attempt,
     _trace_record,
 )
@@ -83,6 +85,7 @@ class PipelineStrategy:
         # stages (consistent with Route skipping OPEN agents). If the breaker has
         # tripped every stage, report that rather than acquiring a worktree.
         runnable = _breaker_runnable(agents, breaker)
+        _progress_skipped(agents, runnable)
         if not runnable:
             return _breaker_all_open_failure(task, agents)
 
@@ -113,6 +116,9 @@ class PipelineStrategy:
                 handoff,
             )
             timeout = config.agent_config(agent.agent_id).timeout_seconds
+            _progress_started(
+                f"stage {stage + 1} of {len(runnable)}: {agent.agent_id}", timeout
+            )
             result = agent.execute(prompt=prompt, workdir=worktree.path, timeout=timeout)
             # RAW snapshot for the stage span: status/error before any gate
             # mutation, duration before the post-loop pipeline-sum mutation.
