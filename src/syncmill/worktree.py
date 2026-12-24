@@ -157,12 +157,21 @@ def git_diff_argv(*args: str) -> list[str]:
     be here because it turns ``--stat`` into a full diff. ``GIT_DIFF_OPTS`` beats
     ``-U``; :func:`pinned_git_env` drops it.
 
+    Settings that only reshape a usable patch (renames, abbreviated ids, quoted
+    paths) are fixed too: a room compares a stored patch with a new capture byte
+    for byte, and the user may change a setting in between. Git has no option for
+    a diff driver's ``xfuncname`` and ``binary``, so those still apply.
+
     Not for :func:`repository_fingerprint`, whose output is a persisted contract.
     """
     return [
-        "git", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "git", "-c", "diff.suppressBlankEmpty=false", "-c", "core.quotePath=true",
+        "-c", "core.abbrev=auto",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=none", "--submodule=short",
-        "--src-prefix=a/", "--dst-prefix=b/", "-O/dev/null", *args,
+        "--src-prefix=a/", "--dst-prefix=b/", "-O/dev/null",
+        "-M", "-l1000", "--diff-algorithm=default", "--indent-heuristic",
+        "--inter-hunk-context=0", *args,
     ]
 
 

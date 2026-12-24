@@ -301,6 +301,25 @@ def test_a_tree_that_matches_its_parent_is_kept_with_its_ignored_files(make):
     assert room.events("workspace.rebuilt") == []
 
 
+def test_a_diff_setting_changed_before_a_repair_does_not_freeze_the_room(
+    make, monkeypatch, isolated_home
+):
+    def rename(number, workdir):
+        if number == 1:
+            (workdir / "README.md").rename(workdir / "GUIDE.md")
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    room = make(Member("claude", on_call=rename))
+    room.round()
+    (isolated_home / ".gitconfig").write_text("[diff]\nrenames = false\n")
+
+    room.repair(room.candidate("claude")["id"])
+
+    assert room.store.get_room(room.room_id)["state"] == "awaiting_decision"
+    assert room.events("workspace.rebuilt") == []
+
+
 OLDER = {
     "two-level prefix": "[diff]\nsrcPrefix = x/y/\ndstPrefix = z/w/\n",
     "textconv": '[diff "up"]\ntextconv = tr a-z A-Z <\n',

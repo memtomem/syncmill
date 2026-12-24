@@ -104,6 +104,43 @@ def test_a_setting_does_not_change_the_patch(edited, isolated_home, setting):
     _assert_rebuilds(source, work, patch)
 
 
+@pytest.mark.parametrize("setting", [
+    "[diff]\nrenames = false\n",
+    "[diff]\nrenames = copies\n",
+    "[diff]\nrenameLimit = 1\n",
+    "[diff]\nsuppressBlankEmpty = true\n",
+    "[diff]\ninterHunkContext = 9\n",
+    "[core]\nquotePath = false\n",
+    "[core]\nabbrev = 20\n",
+])
+def test_a_setting_that_only_reshapes_a_patch_does_not_change_it(
+    tmp_path, isolated_home, setting
+):
+    """The patch would still apply, but rooms compare captures byte for byte."""
+    work = tmp_path / "work"
+    work.mkdir()
+    _git(work, "init", "-q")
+    for name, text in (("a", TEXT), ("one", TEXT * 2), ("two", TEXT * 3), ("\u00e9", "x\n")):
+        (work / f"{name}.txt").write_text(text)
+    _git(work, "add", "-A")
+    _git(work, "commit", "-qm", "base")
+    # Two hunks a few lines apart, a copy of the changed file, two edited renames.
+    (work / "a.txt").write_text(
+        TEXT.replace("line 3\n", "three\n").replace("line 9\n", "nine\n")
+    )
+    (work / "copy.txt").write_text(TEXT + "copied\n")
+    for name, text in (("one", TEXT * 2), ("two", TEXT * 3)):
+        (work / f"{name}.txt").unlink()
+        (work / f"new-{name}.txt").write_text(text + "more\n")
+    (work / "\u00e9.txt").write_text("y\n")
+    default = capture_changes(work, git_dir=None)
+    assert default.patch.count("rename from ") == 2
+
+    (isolated_home / ".gitconfig").write_text(setting)
+
+    assert capture_changes(work, git_dir=None) == default
+
+
 @pytest.mark.parametrize("name, value", [
     ("GIT_EXTERNAL_DIFF", "echo"), ("GIT_DIFF_OPTS", "-u0"),
 ])
