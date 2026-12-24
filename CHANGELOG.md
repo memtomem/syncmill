@@ -167,7 +167,9 @@ All notable changes to SyncMill are documented here.
   options. With Git's defaults the patch is unchanged. Patches stored before
   this fix stay as they are. `room repair` from a candidate stored under such
   a setting can stop with `does not reproduce its patch`; the member's
-  worktree is kept and the room needs recovery.
+  worktree is kept and the room needs recovery. A repair is now refused,
+  before it starts, when the member's worktree holds a Git repository the
+  candidate does not record.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.
