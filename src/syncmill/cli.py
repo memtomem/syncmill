@@ -2645,17 +2645,25 @@ def _explain_interrupt(supervisor: Supervisor, repo: str | None) -> None:
     the command is printed only when it would find this workspace.
     """
     workspace = supervisor.recovery_workspace
-    if workspace is None or not workspace.is_dir():
+    if workspace is None:
         return
+    try:
+        if not workspace.is_dir():
+            return
+        kept = (workspace / _RECOVERY_MARKER).is_file()
+    except OSError:  # must not replace the Ctrl-C
+        kept = False
     echo("Interrupted. No agent changes were applied to your checkout.", err=True)
     echo(
         f"The agents' working copies, if any, are under {_shown(workspace / 'worktrees')}",
         err=True,
     )
-    if not (workspace / _RECOVERY_MARKER).is_file():
+    if not kept:
         echo("Copy what you need now: a later run may delete it.", err=True)
         return
     try:
+        # `run --repo '~/x'` works on the expanded path; `recover` takes it as is.
+        repo = None if repo is None else str(Path(repo).expanduser())
         _, config = _target_project_config(Path(repo or "."))
         found = any(
             ws.path.resolve() == workspace.resolve()

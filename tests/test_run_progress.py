@@ -189,13 +189,18 @@ def test_a_huge_error_is_not_split_into_lines():
     )
     log: list[str] = []
 
-    tracemalloc.start()
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
         with progress_to(log.append):
             base._progress_fallback(result, "claude", "codex")
-        peak = tracemalloc.get_traced_memory()[1]
+        peak = tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
 
     assert log == ["claude failed: boom; trying codex"]
     assert peak < 1_000_000  # splitting this error takes tens of megabytes
@@ -305,6 +310,32 @@ def test_the_command_repeats_repo(monkeypatch, repo, tmp_path):
     ]
     assert CliRunner().invoke(cli, _command(stderr)).exit_code == 0
     assert not workspace.exists()
+
+
+def test_the_command_has_a_home_relative_repo_expanded(monkeypatch, repo, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("HOME", str(repo.parent))
+
+    stderr = _interrupted(monkeypatch, "--repo", f"~/{repo.name}")
+
+    assert _command(stderr)[-2:] == ["--repo", str(repo)]
+    assert CliRunner().invoke(cli, _command(stderr)).exit_code == 0
+    assert list((tmp_path / "ws").iterdir()) == []
+
+
+def test_an_unreadable_workspace_does_not_replace_the_ctrl_c(monkeypatch, repo):
+    real = Path.is_file
+
+    def denied(self):
+        if self.name == worktree_module._RECOVERY_MARKER:
+            raise PermissionError(13, "Permission denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_file", denied)
+
+    assert "Copy what you need now" in _interrupted(monkeypatch)
 
 
 def test_no_command_when_recover_would_look_elsewhere(monkeypatch, repo, tmp_path):
