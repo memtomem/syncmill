@@ -189,6 +189,36 @@ def encode_json_document(value: object) -> bytes:
 _MAX_RECEIPT_BYTES = 64 * 1024
 
 
+def _owner_pid(lease_owner: str | None) -> int | None:
+    """The local pid in a ``"{pid}-{token}"`` owner, or None if it names none."""
+    try:
+        pid = int((lease_owner or "").split("-", 1)[0])
+    except (TypeError, ValueError):
+        return None
+    return pid if 0 < pid <= 0xFFFFFFFF else None
+
+
+def worker_present(lease_owner: str | None) -> bool:
+    """Whether the owner's process exists, observed without touching it.
+
+    For read-only views. ``_worker_alive`` reaps an exited child, which would take
+    its exit status from the code waiting for it; here an exited but unreaped
+    worker still counts as present until its parent collects it.
+    """
+    pid = _owner_pid(lease_owner)
+    if pid is None:
+        return False
+    if os.name == "nt":  # kill(pid, 0) terminates there
+        return _windows_worker_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
 def _worker_alive(lease_owner: str | None) -> bool:
     """Best-effort local PID check for an expired detached apply lease.
 
@@ -197,11 +227,8 @@ def _worker_alive(lease_owner: str | None) -> bool:
     or unparsable owner reports dead, matching the recovery precedent that a
     strand we cannot prove live is safe to reconcile.
     """
-    try:
-        pid = int((lease_owner or "").split("-", 1)[0])
-        if pid <= 0 or pid > 0xFFFFFFFF:
-            return False
-    except (TypeError, ValueError):
+    pid = _owner_pid(lease_owner)
+    if pid is None:
         return False
 
     # On Windows, ``os.kill(pid, 0)`` is destructive: signals other than the

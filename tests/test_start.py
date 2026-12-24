@@ -91,7 +91,7 @@ def test_dry_run_shows_the_screen_and_runs_nothing(monkeypatch, project, calls):
 
     assert result.exit_code == 0, result.output
     assert "Mode           single agent" in result.output
-    assert "Agents         codex (timeout 5 min)" in result.output
+    assert "Agents         codex (timeout 45 min)" in result.output
     assert "Agent calls    at most 1 call" in result.output
     assert "Verification   none — the result will be unverified" in result.output
     assert f"Repository     {project}" in result.output
@@ -850,7 +850,7 @@ def test_compare_with_three_ready_agents_lets_you_pick_the_pair(
     )
 
     assert result.exit_code == 0, result.output
-    assert "Agents         claude (timeout 5 min), kimi-code (timeout 5 min)" in result.output
+    assert "Agents         claude (timeout 45 min), kimi-code (timeout 45 min)" in result.output
     assert room["created"] == []
 
 

@@ -26,6 +26,7 @@ class FailureKind(StrEnum):
     """
 
     TIMEOUT = "timeout"  # killed at the configured agent timeout
+    TURN_LIMIT = "turn_limit"  # stopped at the configured agent turn limit
     LAUNCH = "launch"  # the CLI could not be started (missing binary, OS error)
     PROVIDER_AUTH = "provider_auth"  # rejected credentials: not logged in, bad/expired key
     PROVIDER_RATE_LIMIT = "provider_rate_limit"  # throttled (HTTP 429)
@@ -35,7 +36,7 @@ class FailureKind(StrEnum):
     def is_environment(self) -> bool:
         """True when the attempt says nothing about the task or the strategy:
         the agent never ran, or its provider refused it."""
-        return self is not FailureKind.TIMEOUT
+        return self not in (FailureKind.TIMEOUT, FailureKind.TURN_LIMIT)
 
 
 class ToolOutcome(StrEnum):

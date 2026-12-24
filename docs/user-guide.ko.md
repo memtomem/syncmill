@@ -730,7 +730,7 @@ Runs 탭에서 확인하세요. `room round --detach`도 worker가 room을 잡�
 uv run --project "$SYNCMILL_SRC" syncmill agents
 ```
 
-우선순위 순서로 에이전트 목록과 켜짐/꺼짐 상태, 제한 시간, 최대 턴 수(max turns)를 보여 줘요.
+우선순위 순서로 에이전트 목록과 켜짐/꺼짐 상태, 제한 시간을 보여 줘요. claude는 최대 턴 수(max turns)도 나와요.
 
 ### `strategies` — 오케스트레이션 전략 목록
 
@@ -1301,8 +1301,8 @@ Runs 탭의 `k`는 정리를 거치는 SIGINT 중단이고, 10초 뒤에도 끝�
 | `SYNCMILL_MEMORY__MEM0__TELEMETRY` | `false`                      | 프로세스의 첫 `mem0` import 때 사용할 값.         |
 | `SYNCMILL_MEMORY__LANGGRAPH__DB_PATH` | `~/.syncmill/langgraph.db` | 영구 LangGraph SQLite 파일.                     |
 | `SYNCMILL_CLAUDE__ENABLED`         | `true`                       | 에이전트 켜기/끄기.                            |
-| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `300`                        | 에이전트 제한 시간(초).                        |
-| `SYNCMILL_CLAUDE__MAX_TURNS`       | `10`                         | 에이전트 최대 턴 수(claude만 적용).            |
+| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `2700`                       | 에이전트 호출 한 번의 제한 시간(초).           |
+| `SYNCMILL_CLAUDE__MAX_TURNS`       | 미설정                       | 최대 턴 수(claude만 적용). 미설정이면 제한 없음. |
 | `SYNCMILL_CLAUDE__PERMISSION_MODE` | 미설정                       | `acceptEdits`: Claude Code에 그 [권한 모드](#에이전트가-워크트리-안에서-할-수-있는-일)를 넘김(claude만 가능). |
 | `SYNCMILL_INTEGRATION__TRACE__ENABLED` | `false`                  | body-free OTLP-JSON trace 파일 생성.             |
 | `SYNCMILL_INTEGRATION__TRACE__EXPORTER` | `file`                   | `otlp-http`면 Phoenix에도 완료 span 전송.       |
@@ -1311,6 +1311,20 @@ Runs 탭의 `k`는 정리를 거치는 SIGINT 중단이고, 10초 뒤에도 끝�
 
 > 한 가지 팁: 하이픈이 든 `kimi-code`는 환경 변수에서 밑줄로 바뀌어요
 > → `SYNCMILL_KIMI_CODE__TIMEOUT_SECONDS`.
+
+#### 제한을 고르는 방법
+
+`timeout_seconds`는 실행 전체가 아니라 에이전트 호출 한 번의 제한입니다. `route`는
+에이전트를 차례로 시도하고 `council`은 단계마다 에이전트를 부르므로 시간이 더해집니다.
+세 에이전트가 모두 멈추면 `route` 실행은 제한의 세 배까지 걸릴 수 있어요. 워크플로에는
+노드들이 함께 쓰는 별도 마감 시간(`[workflow]`)도 있습니다. 기본값이 45분인 이유는 실제
+저장소에서 테스트까지 돌리는 작업이 25~35분 걸리는 것을 측정했기 때문입니다. 일반
+`run`에서 제한에 걸린 에이전트의 수정 내용은 사라지므로, 작업에 필요한 시간보다 넉넉하게
+잡고 간단한 질문에는 `--timeout 300`처럼 줄이세요.
+
+`max_turns`는 claude의 턴 수 제한이고 기본으로는 설정되어 있지 않습니다. 이때도 시간
+제한은 적용됩니다. 비용을 한 번 더 묶고 싶을 때 설정하세요. 어느 제한에 걸리든 실패
+메시지가 늘려야 할 설정을 알려 줍니다.
 
 ### Phoenix로 trace 스트리밍하기
 

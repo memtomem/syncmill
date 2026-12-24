@@ -32,7 +32,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from syncmill.artifacts import printable_name
+from syncmill.artifacts import printable_name, worker_present
 from syncmill.worktree import fingerprint_matches
 from syncmill.models import TokenUsage
 from syncmill.rooms import (
@@ -989,7 +989,11 @@ def _missing_members(
                 + ", ".join(_p(member_id) for member_id in strays)
             )
     lease = round_row.get("lease_expires")
-    lease_live = isinstance(lease, (int, float)) and lease > now
+    # A round may outlast its lease: nothing renews it, and recovery leaves a round
+    # alone while its worker lives. A read must not call that round abandoned.
+    lease_live = isinstance(lease, (int, float)) and (
+        lease > now or worker_present(round_row.get("lease_owner"))
+    )
     missing: list[MissingMember] = []
     for member_id, provider_id in expected:
         if member_id in have:

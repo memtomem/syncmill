@@ -379,8 +379,8 @@ Neither is exhaustive — the field definitions in `src/syncmill/config.py` are.
 | `SYNCMILL_MODEL_ROUTING__MODE` | `off` | Difficulty-based model routing: `off` or `observe` (experimental) |
 | `SYNCMILL_MODEL_ROUTING__MODELS` | `{}` | Tier→provider→selector map (JSON), e.g. `{"low":{"codex":"<selector>"}}` |
 | `SYNCMILL_CLAUDE__ENABLED` | `true` | Enable/disable an agent |
-| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `300` | Per-agent timeout |
-| `SYNCMILL_CLAUDE__MAX_TURNS` | `10` | Per-agent max turns |
+| `SYNCMILL_CLAUDE__TIMEOUT_SECONDS` | `2700` | Seconds one agent call may take |
+| `SYNCMILL_CLAUDE__MAX_TURNS` | unset | Turn limit; unset passes none |
 | `SYNCMILL_CLAUDE__PERMISSION_MODE` | unset | `acceptEdits`: pass Claude Code that permission mode (claude only) |
 
 (`CLAUDE`, `CODEX`, `KIMI_CODE` sub-configs all accept `ENABLED`,
@@ -421,8 +421,8 @@ db_path = "~/.memtomem/memtomem.db"
 # db_path = "~/.syncmill/langgraph.db"
 
 [claude]
-timeout_seconds = 600
-max_turns = 12
+timeout_seconds = 3600
+# max_turns = 100
 # Optional, claude only: Claude Code's mode for accepting file changes in a
 # run's working directory. Unset, Claude Code's own settings decide.
 # permission_mode = "acceptEdits"
@@ -430,7 +430,7 @@ max_turns = 12
 # Per-agent tables use the FIELD name — so kimi-code is the underscored
 # [kimi_code], matching the SYNCMILL_KIMI_CODE__ env prefix.
 [kimi_code]
-timeout_seconds = 300
+timeout_seconds = 1200
 # Optional exact names only; wildcard credential exposure is rejected.
 workflow_env_allowlist = []
 

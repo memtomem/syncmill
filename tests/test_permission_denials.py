@@ -383,7 +383,7 @@ def test_a_route_failure_names_the_denials_beside_the_attempt(monkeypatch, capsy
     assert result.status is TaskStatus.FAILED and result.agent_id == "none"
     assert result.error == (
         "All agents failed:\n"
-        "  [claude] Unknown Claude error (denied tool calls: Bash 1, Write 1)"
+        "  [claude] Stopped at the turn limit; to allow more, raise max_turns for claude (denied tool calls: Bash 1, Write 1)"
     )
     # The failure is a new result: the attempt's own field is not carried over,
     # so nothing is said twice.
@@ -404,7 +404,7 @@ def test_each_failed_attempt_keeps_its_own_reason(monkeypatch):
 
     assert result.error == (
         "All agents failed:\n"
-        "  [claude] Unknown Claude error (denied tool calls: Bash 1, Write 1)\n"
+        "  [claude] Stopped at the turn limit; to allow more, raise max_turns for claude (denied tool calls: Bash 1, Write 1)\n"
         "  [codex] codex broke"
     )
 
@@ -417,7 +417,7 @@ def test_a_pipeline_stage_failure_names_the_denials(monkeypatch):
     assert result.status is TaskStatus.FAILED and result.agent_id == "claude"
     assert result.error == (
         "Pipeline failed at stage 1/1 (claude): "
-        "Unknown Claude error (denied tool calls: Bash 1, Write 1)"
+        "Stopped at the turn limit; to allow more, raise max_turns for claude (denied tool calls: Bash 1, Write 1)"
     )
     assert result.permission_denials is None
 

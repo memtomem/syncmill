@@ -723,6 +723,32 @@ def _malformed_transcript_error(stdout: str) -> str | None:
     return None
 
 
+def _timeout_error(timeout: int) -> str:
+    """What a timed-out attempt says, wherever its error ends up.
+
+    Rooms, workflows and the trace recognize a timeout by the ``Timed out after``
+    prefix. The advice is the same every time on purpose: the agent is handed a
+    number and cannot tell whether its own setting, ``--timeout`` or a workflow's
+    lower limit produced it.
+    """
+    return (
+        f"Timed out after {timeout}s; to allow longer, raise the agent's "
+        "timeout_seconds or pass run --timeout (a workflow may set a lower limit)"
+    )
+
+
+_TURN_LIMIT_ERROR = "Stopped at the turn limit; to allow more, raise max_turns for claude"
+
+
+def _is_claude_turn_limit(event: dict) -> bool:
+    """The CLI stopped at ``--max-turns``: exit 1, no ``result`` key (2.1.354)."""
+    return (
+        event.get("is_error") is True
+        and event.get("type") == "result"
+        and event.get("subtype") == "error_max_turns"
+    )
+
+
 def _claude_error_message(event: dict) -> str | None:
     """Extract a human-readable error from an event, or ``None`` if it is not one.
 
@@ -733,6 +759,8 @@ def _claude_error_message(event: dict) -> str | None:
     limiting is deliberately not given retry semantics here, so a rate-limited
     agent fails like any other and the existing breaker/fallback paths apply.
     """
+    if _is_claude_turn_limit(event):
+        return _TURN_LIMIT_ERROR
     if event.get("is_error") is True and event.get("type") in (None, "result"):
         result = event.get("result")
         return result if isinstance(result, str) and result.strip() else "Unknown Claude error"
@@ -777,6 +805,8 @@ def _claude_failure_kind(event: dict) -> FailureKind | None:
         error = event.get("error")
         kind = error.get("type") if isinstance(error, dict) else None
         return _CLAUDE_ERROR_TYPE_KINDS.get(kind) if isinstance(kind, str) else None
+    if _is_claude_turn_limit(event):
+        return FailureKind.TURN_LIMIT
     kind = _status_failure_kind(event.get("api_error_status"))
     if kind is not None:
         return kind
@@ -1080,7 +1110,7 @@ class CLIAgent:
             return self._failure(
                 task_id,
                 output=_clean_output(exc.stdout),
-                error=f"Timed out after {timeout}s",
+                error=_timeout_error(timeout),
                 duration=monotonic() - start,
                 failure_kind=FailureKind.TIMEOUT,
             )
@@ -1196,12 +1226,12 @@ class CLIAgent:
                 with contextlib.suppress(Exception):
                     sink.feed(
                         sink_key,
-                        f"\n[syncmill] timed out after {timeout}s\n".encode(),
+                        f"\n[syncmill] {_timeout_error(timeout)}\n".encode(),
                     )
             return self._failure(
                 task_id,
                 output="",
-                error=f"Timed out after {timeout}s",
+                error=_timeout_error(timeout),
                 duration=monotonic() - start,
                 failure_kind=FailureKind.TIMEOUT,
             )
@@ -1305,7 +1335,11 @@ class ClaudeAgent(CLIAgent):
             "-p", prompt,
             "--output-format", "stream-json" if capture_enabled else "json",
             *(["--verbose"] if capture_enabled else []),
-            "--max-turns", str(self._config.max_turns),
+            *(
+                ["--max-turns", str(self._config.max_turns)]
+                if self._config.max_turns is not None
+                else []
+            ),
             *(
                 ["--resume", session_id]
                 if session_id and resume

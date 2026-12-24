@@ -104,6 +104,18 @@ All notable changes to SyncMill are documented here.
 
 ### Changed
 
+- Agent limits fit repository-sized work. `timeout_seconds` now defaults to
+  2700 (was 300) for every agent and claude's `max_turns` to no limit (was 10);
+  values you set are unchanged. Four measured claude runs on past changes of
+  this repository took 25 to 35 minutes each, so the old defaults would have
+  stopped all of them. An agent that hangs now holds its call for up to 45
+  minutes. An open `room repair` preview must be taken again after upgrading,
+  because its token covers the agent settings.
+- A run stopped at a limit names the setting to raise. A timeout adds the
+  advice after `Timed out after Ns`, and claude's turn limit reads `Stopped at
+  the turn limit; …` instead of `Unknown Claude error` and is recorded as
+  `failure_kind: turn_limit`.
+- `run --timeout` refuses 0 and negative values; 0 used to be ignored.
 - `run` and `apply` no longer present an unverified result as a plain success
   (#265). A completed result with no gate report prints `Unverified: no quality
   gate ran on this result` in `run`, `run --monitor`, `continue` and `board run
@@ -143,6 +155,9 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `room compare` and `room export` no longer report a round's unfinished members
+  as `no_candidate` (`lease expired`) while its worker is still running past the
+  lease.
 - `syncmill start`'s single-agent run now uses the route strategy its
   confirmation screen describes. It used to run the configured default
   strategy (or the default team's), so a council or decompose default made
