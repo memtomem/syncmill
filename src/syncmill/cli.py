@@ -2639,10 +2639,10 @@ def _echo_progress(message: str) -> None:
 def _explain_interrupt(supervisor: Supervisor, repo: str | None) -> None:
     """After a Ctrl-C: where the agents' work is and how to delete it.
 
-    The path comes first, because finding out whether ``recover`` would see the
-    workspace reads configuration and asks Git. ``run`` and ``recover`` do not
-    always read the same configuration (a subdirectory, SYNCMILL_REPO_ROOT), so
-    the command is printed only when it would find this workspace.
+    Nothing here may wait: it reads no configuration and starts no Git. So the
+    command is not checked against what ``recover`` would read, which can differ
+    (a subdirectory, SYNCMILL_REPO_ROOT). It takes an exact workspace name and
+    deletes nothing when it does not find it, and the path is printed anyway.
     """
     workspace = supervisor.recovery_workspace
     if workspace is None:
@@ -2661,22 +2661,10 @@ def _explain_interrupt(supervisor: Supervisor, repo: str | None) -> None:
     if not kept:
         echo("Copy what you need now: a later run may delete it.", err=True)
         return
-    try:
-        # `run --repo '~/x'` works on the expanded path; `recover` takes it as is.
-        repo = None if repo is None else str(Path(repo).expanduser())
-        _, config = _target_project_config(Path(repo or "."))
-        found = any(
-            ws.path.resolve() == workspace.resolve()
-            for ws in list_retained_workspaces(Path(config.workspace.root))
-        )
-    except (click.ClickException, OSError, RuntimeError, ValueError):
-        found = False
-    if not found:
-        echo("They are not deleted automatically.", err=True)
-        return
     options = ["--discard", workspace.name]
     if repo is not None:
-        options += ["--repo", repo]
+        # `run --repo '~/x'` works on the expanded path; `recover` takes it as is.
+        options += ["--repo", os.path.expanduser(repo)]
     echo(
         "Delete them when you no longer need them: "
         + printable_command("syncmill", "recover", options=options),

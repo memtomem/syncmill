@@ -338,7 +338,7 @@ def test_an_unreadable_workspace_does_not_replace_the_ctrl_c(monkeypatch, repo):
     assert "Copy what you need now" in _interrupted(monkeypatch)
 
 
-def test_no_command_when_recover_would_look_elsewhere(monkeypatch, repo, tmp_path):
+def test_a_command_that_looks_elsewhere_deletes_nothing(monkeypatch, repo, tmp_path):
     # `run` reads the current directory's file, `recover` the repository root's.
     monkeypatch.setitem(SyncmillConfig.model_config, "toml_file", "syncmill.toml")
     monkeypatch.delenv("SYNCMILL_WORKSPACE__ROOT")
@@ -351,19 +351,36 @@ def test_no_command_when_recover_would_look_elsewhere(monkeypatch, repo, tmp_pat
     stderr = _interrupted(monkeypatch)
 
     (workspace,) = (tmp_path / "sub-ws").iterdir()
-    assert str(workspace) in stderr
-    assert "They are not deleted automatically." in stderr
-    assert "--discard" not in stderr
+    assert f"are under {workspace / 'worktrees'}" in stderr
+    refused = CliRunner().invoke(cli, _command(stderr))
+    assert refused.exit_code == 1
+    assert "no retained workspace named" in refused.output
+    assert workspace.is_dir()
 
 
-def test_no_command_when_recovers_configuration_cannot_be_read(monkeypatch, repo, tmp_path):
-    # `run --repo` beats SYNCMILL_REPO_ROOT; `recover --repo` does not.
-    monkeypatch.setenv("SYNCMILL_REPO_ROOT", str(tmp_path / "gone"))
+def test_after_a_ctrl_c_no_configuration_is_read_and_no_git_runs(
+    monkeypatch, repo, tmp_path
+):
+    """Either could keep a stopped run waiting (Git's timeout is ten minutes)."""
+    workspace = tmp_path / "ws" / "run-1"
+    workspace.mkdir(parents=True)
+    (workspace / worktree_module._RECOVERY_MARKER).write_text("")
 
-    stderr = _interrupted(monkeypatch, "--repo", str(repo))
+    def waits(*args, **kwargs):
+        raise AssertionError("the Ctrl-C handler must not wait")
 
-    assert "Interrupted." in stderr
-    assert "They are not deleted automatically." in stderr
+    def stopped(self, *args, **kwargs):
+        self.recovery_workspace = workspace
+        for name in ("load_project_config", "SyncmillConfig", "_run_git"):
+            monkeypatch.setattr(f"syncmill.cli.{name}", waits)
+        monkeypatch.setattr("subprocess.Popen", waits)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Supervisor, "run", stopped)
+    result = CliRunner().invoke(cli, ["run", "p"])
+
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert _command(result.stderr) == ["recover", "--discard", "run-1"]
 
 
 def test_a_workspace_without_its_marker_is_not_called_safe(monkeypatch, repo, tmp_path):
@@ -379,7 +396,7 @@ def test_a_workspace_without_its_marker_is_not_called_safe(monkeypatch, repo, tm
         stderr = _interrupted(patch)
 
     assert "Copy what you need now: a later run may delete it." in stderr
-    assert "not deleted automatically" not in stderr and "--discard" not in stderr
+    assert "--discard" not in stderr
     # It is true: once the owner is gone, the next run's sweep takes it.
     monkeypatch.setattr(worktree_module, "_process_is_alive", lambda pid: False)
     assert worktree_module.sweep_orphaned_workspaces(tmp_path / "ws") == 1

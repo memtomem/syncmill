@@ -760,10 +760,12 @@ named as skipped. Between these lines nothing is printed while an agent works; f
 concurrent strategies `--monitor` shows it live.
 
 Ctrl-C stops the agents, exits 1 and applies nothing to your checkout. If agents had
-workspaces, the message says where their working copies are and, when it applies to this
-workspace, the `syncmill recover --discard` command that deletes them. They stay until you
-delete them, unless the message says to copy what you need now: then syncmill could not
-mark the workspace as kept, and a later run may delete it.
+workspaces, the message says where their working copies are and gives the
+`syncmill recover --discard` command that deletes them. They stay until you delete them.
+The command reads the repository root's configuration; if you ran from a subdirectory with
+its own `syncmill.toml`, it may not find the workspace, and then deletes nothing. If the
+message says to copy what you need now instead, syncmill could not mark the workspace as
+kept, and a later run may delete it.
 
 Detached background workers such as `apply --detach` and `room round --detach`
 require POSIX process and file-locking primitives. Use foreground execution on
