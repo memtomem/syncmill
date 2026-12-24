@@ -356,7 +356,7 @@ uv run --project "$SYNCMILL_SRC" syncmill run \
 ```text
 [syncmill] Executing task 1a2b3c4d...
 [syncmill] Agent: codex (forced, no fallback)
-[syncmill] codex started (limit 45 min)
+[syncmill] codex started (limit 2 min)
 
 [codex] Completed in 42.1s
 [syncmill] Unverified: no quality gate ran on this result. To check results, add commands under [gate] in syncmill.toml.
@@ -724,8 +724,9 @@ stderr로 알려 줘요. `route`에서는 앞 에이전트가 왜 안 됐고 다
 [syncmill] codex started (limit 45 min)
 ```
 
-이유는 에이전트가 낸 오류의 첫 줄이에요. 그래서 다음 에이전트가 성공해도 CI 로그에 남을 수
-있어요. 서킷 브레이커가 열려 건너뛴 에이전트도 이름이 나와요. 에이전트가 일하는 동안에는 이 줄들
+이유는 에이전트가 낸 오류나 품질 게이트 판정에서 비어 있지 않은 첫 줄이고, 200자에서 잘려요.
+게이트 판정에는 실패한 게이트 명령이 들어가요. 그래서 다음 에이전트가 성공해도 이런 내용이 CI
+로그에 남을 수 있어요. 서킷 브레이커가 열려 건너뛴 에이전트도 이름이 나와요. 에이전트가 일하는 동안에는 이 줄들
 사이에 아무것도 나오지 않아요. 동시 전략은 `--monitor`로 실시간으로 볼 수 있어요.
 
 Ctrl-C를 누르면 에이전트를 멈추고 종료 코드 1로 끝나며, 내 체크아웃에는 아무것도 적용하지 않아요.

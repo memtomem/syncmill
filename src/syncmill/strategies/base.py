@@ -536,8 +536,11 @@ _PROGRESS: contextvars.ContextVar[Callable[[str], None] | None] = (
     contextvars.ContextVar("syncmill_progress", default=None)
 )
 
-#: How much of an agent's error a progress line quotes.
+#: How much of a failure's text a progress line quotes.
 _PROGRESS_REASON_CHARS = 200
+#: The start of the first line that is not blank, one character past the limit
+#: so a cut shows. Matched, not split: an error can be megabytes long.
+_FIRST_LINE = re.compile(rf"\S[^\r\n]{{0,{_PROGRESS_REASON_CHARS}}}")
 
 
 @contextlib.contextmanager
@@ -582,9 +585,10 @@ def _progress_started(agent_id: str, timeout: int) -> None:
 
 def _progress_fallback(result: TaskResult, agent_id: str, next_id: str) -> None:
     """Why this attempt did not win, and who runs next. Quotes the first line
-    of the agent's own error, the text a run where every agent fails prints."""
-    lines = (line.strip() for line in (result.error or "").splitlines())
-    reason = next((line for line in lines if line), f"exit code {result.exit_code}")
+    of the agent's error or of the gate's verdict, the text a run where every
+    agent fails prints."""
+    found = _FIRST_LINE.search(result.error or "")
+    reason = found[0].rstrip() if found else f"exit code {result.exit_code}"
     if len(reason) > _PROGRESS_REASON_CHARS:
         reason = reason[:_PROGRESS_REASON_CHARS] + "…"
     _progress(f"{agent_id} failed: {reason}; trying {next_id}")

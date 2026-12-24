@@ -85,9 +85,9 @@ class PipelineStrategy:
         # stages (consistent with Route skipping OPEN agents). If the breaker has
         # tripped every stage, report that rather than acquiring a worktree.
         runnable = _breaker_runnable(agents, breaker)
+        _progress_skipped(agents, runnable)
         if not runnable:
             return _breaker_all_open_failure(task, agents)
-        _progress_skipped(agents, runnable)
 
         # One worktree shared by every stage: a pipeline's whole point is that
         # each stage builds on the working tree the previous stage left behind,

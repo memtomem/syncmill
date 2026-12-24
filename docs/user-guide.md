@@ -341,7 +341,7 @@ Successful output has this shape:
 ```text
 [syncmill] Executing task 1a2b3c4d...
 [syncmill] Agent: codex (forced, no fallback)
-[syncmill] codex started (limit 45 min)
+[syncmill] codex started (limit 2 min)
 
 [codex] Completed in 42.1s
 [syncmill] Unverified: no quality gate ran on this result. To check results, add commands under [gate] in syncmill.toml.
@@ -753,8 +753,9 @@ tried next:
 [syncmill] codex started (limit 45 min)
 ```
 
-The reason is the first line of the agent's own error, so it can end up in a CI log even
-when a later agent succeeds. An agent whose [circuit breaker](#circuit-breaker) is open is
+The reason is the first non-blank line, cut at 200 characters, of the agent's own error or
+of the [quality gate](#quality-gates) verdict, which names the failed gate command. So
+either can end up in a CI log even when a later agent succeeds. An agent whose [circuit breaker](#circuit-breaker) is open is
 named as skipped. Between these lines nothing is printed while an agent works; for the
 concurrent strategies `--monitor` shows it live.
 

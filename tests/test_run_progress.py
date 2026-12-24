@@ -7,6 +7,7 @@ The strategies are real with fake agents; the CLI cases replace the Supervisor's
 from __future__ import annotations
 
 import shlex
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,7 @@ def test_a_gate_rejection_is_a_reason_too():
         ("\n  first line  \nsecond", "first line"),
         ("x" * 200, "x" * 200),
         ("x" * 201, "x" * 200 + "…"),
+        ("carriage\rreturn", "carriage"),
     ],
 )
 def test_the_reason_is_one_bounded_line(error, shown):
@@ -163,6 +165,40 @@ def test_an_agent_with_an_open_circuit_is_named(strategy):
 
     assert log[0] == "claude skipped: its circuit breaker is open"
     assert len(log) == 2 and "codex started" in log[1]
+
+
+@pytest.mark.parametrize("strategy", [RouteStrategy(), PipelineStrategy()])
+def test_every_agent_skipped_is_said_too(strategy):
+    log: list[str] = []
+
+    with progress_to(log.append):
+        result = _execute(
+            strategy, [FakeAgent("claude")], breaker=FakeBreaker(open_agents={"claude"}),
+        )
+
+    assert result.status is FAILED
+    assert log == ["claude skipped: its circuit breaker is open"]
+
+
+def test_a_huge_error_is_not_split_into_lines():
+    error = "\n" * 1000 + "boom\n" * 1_000_000
+    failed = Task(prompt="p")
+    result = base.TaskResult(
+        task_id=failed.id, agent_id="claude", status=FAILED, output="", exit_code=1,
+        duration_seconds=0.0, error=error,
+    )
+    log: list[str] = []
+
+    tracemalloc.start()
+    try:
+        with progress_to(log.append):
+            base._progress_fallback(result, "claude", "codex")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert log == ["claude failed: boom; trying codex"]
+    assert peak < 1_000_000  # splitting this error takes tens of megabytes
 
 
 def test_a_broken_listener_does_not_fail_the_run():

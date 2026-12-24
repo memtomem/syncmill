@@ -50,9 +50,9 @@ class RouteStrategy:
         # has tripped them all, say so clearly rather than searching memory or
         # acquiring worktrees for nobody.
         runnable = _breaker_runnable(agents, breaker)
+        _progress_skipped(agents, runnable)
         if not runnable:
             return _breaker_all_open_failure(task, agents)
-        _progress_skipped(agents, runnable)
 
         # Search memory for relevant context
         enriched_prompt = _enrich_prompt(
