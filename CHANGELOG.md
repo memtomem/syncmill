@@ -158,6 +158,17 @@ All notable changes to SyncMill are documented here.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.
+- `syncmill start` no longer offers a verification command that cannot start
+  as the default answer (#171). It suggested `python -m pytest -q` even with
+  no `python` on `PATH`, and the check failed only after the agents had run.
+  A suggestion whose program is missing, or whose `python` is syncmill's own
+  virtual environment without pytest, now says so and is not the default;
+  choosing or typing such a command asks "Use it anyway?". A command already
+  in `[gate]` gets a warning on the confirmation screen and is not blocked. A
+  blank typed command returns to the menu instead of turning verification off.
+  In a project with a `uv.lock` and a `pyproject.toml` that mentions pytest,
+  the example for typing a command is `uv run --locked python -m pytest -q`.
+  No verification command is run to find this out.
 - `syncmill start`'s single-agent run now uses the route strategy its
   confirmation screen describes. It used to run the configured default
   strategy (or the default team's), so a council or decompose default made

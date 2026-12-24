@@ -9,9 +9,13 @@ renders the confirmation screen shown before any agent starts (also what
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
+import shlex
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,6 +94,80 @@ def discover_gate_commands(repo: Path) -> list[GateSuggestion]:
     return found
 
 
+def example_gate_command(repo: Path) -> str:
+    """The example shown where the user types a verification command.
+
+    Only an example, never a suggestion with a number: whether pytest is in the
+    environment ``uv run`` builds by default cannot be told from the files.
+    ``--locked`` because a plain ``uv run`` updates a stale lock inside the
+    throwaway checkout, and the check would pass for a lock the change does not
+    contain.
+    """
+    try:
+        listed = {entry.name for entry in os.scandir(repo)}
+    except OSError:
+        listed = set()
+    if {"uv.lock", "pyproject.toml"} <= listed and _read(repo / "uv.lock") is not None:
+        if "pytest" in (_read(repo / "pyproject.toml") or ""):
+            return "uv run --locked python -m pytest -q"
+    return "python -m pytest -q"
+
+
+def _find_program(name: str) -> str | None:
+    """Where a gate would find ``name``, ``""`` when that cannot be told, or
+    ``None`` when no directory on PATH has it.
+
+    A relative or empty PATH entry is looked up in the worktree, whose content
+    is not known before the agents ran, so the answer is open from the first
+    such entry on; an earlier directory that has the program settles it.
+    """
+    for directory in os.get_exec_path():
+        if not os.path.isabs(directory):
+            return ""
+        found = shutil.which(name, path=directory)
+        if found is not None:
+            return found
+    return None
+
+
+def _is_own_environment(program: str) -> bool:
+    """Whether ``program`` lies in the virtual environment running syncmill:
+    ``uvx`` and ``uv run --project`` put that one first on PATH."""
+    if sys.prefix == sys.base_prefix:
+        return False
+    try:
+        return os.path.samefile(os.path.dirname(program), os.path.join(sys.prefix, "bin"))
+    except OSError:
+        return False
+
+
+def gate_command_problem(command: str) -> str | None:
+    """Why a verification command looks unable to run here, or ``None``.
+
+    Advice, not a verdict: ``None`` means no known problem, never that the
+    command will pass. Starts no process and imports nothing.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return f"it cannot be parsed: {printable_name(str(exc))}"
+    if not argv:
+        return "it is empty"
+    if "/" in argv[0]:
+        return None  # relative to the worktree, or the user's own path
+    program = _find_program(argv[0])
+    if program is None:
+        return f"{printable_name(argv[0])} was not found on PATH"
+    if program and argv[:3] == ["python", "-m", "pytest"] and _is_own_environment(program):
+        try:
+            missing = importlib.util.find_spec("pytest") is None
+        except ValueError:
+            missing = False
+        if missing:
+            return "python here is the one running syncmill, and it has no pytest"
+    return None
+
+
 @dataclass(frozen=True)
 class StartPlan:
     """Everything the confirmation screen states, decided before any agent runs."""
@@ -107,6 +185,8 @@ class StartPlan:
     # one of ``agents``: the setting can come from the project's own file, so
     # the screen says it is on before anything runs.
     claude_permission_mode: str | None = None
+    # One line per gate command that looks unable to run here.
+    gate_problems: tuple[str, ...] = ()
 
 
 def _duration(seconds: int) -> str:
@@ -134,6 +214,8 @@ def render_start_plan(plan: StartPlan) -> str:
         }.get(plan.gate_scope, printable_name(plan.gate_scope))
         commands = "; ".join(printable_name(cmd) for cmd in plan.gate_commands)
         check = f"{commands}  ({scope})"
+        for problem in plan.gate_problems:
+            check += f"\n                 warning: {printable_name(problem)}"
     else:
         check = "none — the result will be unverified"
     repository = printable_name(plan.repository)

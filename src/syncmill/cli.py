@@ -920,29 +920,47 @@ def _choose_gate(
     config: SyncmillConfig, repo_path: Path, interactive: bool
 ) -> tuple[list[str], str, bool]:
     """(commands, scope, save) — scope is "config", "this run" or "none"."""
-    from syncmill.start import discover_gate_commands
+    from syncmill.start import (
+        discover_gate_commands, example_gate_command, gate_command_problem,
+    )
 
     if config.gate.commands:
         return list(config.gate.commands), "config", False
     if not interactive:
         return [], "none", False
     suggestions = discover_gate_commands(repo_path)
+    problems = [gate_command_problem(s.command) for s in suggestions]
     lines = ["How should each result be verified? (nothing has been run)"]
-    for i, suggestion in enumerate(suggestions, start=1):
-        lines.append(f"  {i}) {_shown(suggestion.command)}   <- {suggestion.source}")
+    for i, (suggestion, problem) in enumerate(zip(suggestions, problems), start=1):
+        note = f"  (may not run: {_shown(problem)})" if problem else ""
+        lines.append(
+            f"  {i}) {_shown(suggestion.command)}   <- {suggestion.source}{note}"
+        )
     own, skip = len(suggestions) + 1, len(suggestions) + 2
     lines += [f"  {own}) Type a command", f"  {skip}) No verification (unverified result)"]
-    choice = click.prompt(
-        "\n".join(lines) + "\n", type=click.IntRange(1, skip), default=1 if suggestions else own,
-    )
-    if choice == skip:
-        return [], "none", False
-    if choice == own:
-        command = click.prompt("Command (run without a shell, e.g. python -m pytest -q)").strip()
-        if not command:
+    default = problems.index(None) + 1 if None in problems else own
+    while True:
+        choice = click.prompt(
+            "\n".join(lines) + "\n", type=click.IntRange(1, skip), default=default,
+        )
+        if choice == skip:
             return [], "none", False
-    else:
-        command = suggestions[choice - 1].command
+        if choice == own:
+            example = example_gate_command(repo_path)
+            command = click.prompt(
+                f"Command (run without a shell, e.g. {example})",
+                default="", show_default=False,
+            ).strip()
+            if not command:
+                continue  # only the skip choice turns verification off
+        else:
+            command = suggestions[choice - 1].command
+        problem = gate_command_problem(command)
+        if problem is None:
+            break
+        echo(f"This command may not run: {_shown(problem)}.")
+        if click.confirm("Use it anyway?", default=False):
+            break
     save = click.confirm(
         "Use it for future runs too? (saves [gate] commands in syncmill.toml)", default=True
     )
@@ -1031,7 +1049,7 @@ def _start_project(
     skip_lesson: tuple[str, ...] = (),
     no_lessons: bool = False,
 ) -> None:
-    from syncmill.start import StartPlan, render_start_plan
+    from syncmill.start import StartPlan, gate_command_problem, render_start_plan
 
     here = Path.cwd()
     try:
@@ -1149,6 +1167,11 @@ def _start_project(
         if config.memory.memory_dir
         else Path(config.memory.db_path).expanduser().parent
     )
+    gate_problems = tuple(
+        f"{command}: {problem}"
+        for command in gate
+        if (problem := gate_command_problem(command)) is not None
+    )
     plan = StartPlan(
         mode=mode,
         agents=tuple(chosen),
@@ -1160,6 +1183,7 @@ def _start_project(
         dirty=dirty,
         memory=_shown(memory_dir),
         claude_permission_mode=config.agent_config("claude").permission_mode,
+        gate_problems=gate_problems,
     )
     echo(render_start_plan(plan))
     if dry_run:

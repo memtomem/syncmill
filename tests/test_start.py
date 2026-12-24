@@ -11,15 +11,23 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 
 import click
 import pytest
 from click.testing import CliRunner
 
 import syncmill.cli as cli_module
+import syncmill.start as start_module
 from syncmill.cli import AgentReadiness, cli
 from syncmill.config import SyncmillConfig
-from syncmill.start import StartPlan, discover_gate_commands, render_start_plan
+from syncmill.start import (
+    StartPlan,
+    discover_gate_commands,
+    example_gate_command,
+    gate_command_problem,
+    render_start_plan,
+)
 from syncmill.teamfile import (
     TeamFileError,
     claude_permission_mode_in_file,
@@ -59,6 +67,8 @@ def project(monkeypatch, git_repo):
 @pytest.fixture
 def calls(monkeypatch):
     """Record what `start` invokes instead of running agents or applying."""
+    # Every program is found, so no test depends on what this machine has.
+    monkeypatch.setattr(start_module, "_find_program", lambda name: f"/stub/{name}")
     seen: dict[str, list] = {"run": [], "diff": [], "apply": []}
 
     def fake_run(**kwargs):
@@ -970,3 +980,231 @@ def test_start_plan_and_candidate_lines_sanitize_control_characters(tmp_path):
     # Deeply nested package.json does not crash discover_gate_commands
     (tmp_path / "package.json").write_text("{" * 5000 + "}" * 5000, encoding="utf-8")
     assert discover_gate_commands(tmp_path) == []
+
+
+# ── a verification command that cannot run here ──────────────────────────
+
+
+def _only_programs(monkeypatch, *names):
+    monkeypatch.setattr(
+        start_module, "_find_program", lambda n: f"/stub/{n}" if n in names else None
+    )
+
+
+def _stub(directory, name):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    # Shell built-ins only: the tests narrow PATH, where `touch` is not found
+    # and a started program would leave no trace.
+    path.write_text('#!/bin/sh\n: > "${0%/*}/ran"\n')
+    path.chmod(0o755)
+    return path
+
+
+def _assert_never_started(stub):
+    """No trace yet, and starting it under the same PATH does leave one."""
+    ran = stub.parent / "ran"
+    assert not ran.exists()
+    subprocess.run([str(stub)], check=True)
+    assert ran.exists()
+
+
+def test_a_suggestion_whose_program_is_missing_is_not_the_default(
+    monkeypatch, project, calls
+):
+    (project / "pyproject.toml").write_text("pytest\n")
+    (project / "Makefile").write_text("test:\n\ttrue\n")
+    _only_programs(monkeypatch, "make")
+
+    result = _start(
+        monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
+        input="\nn\nn\n",  # Enter takes the default; don't save; don't run
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "1) python -m pytest -q   <- pyproject.toml"
+        "  (may not run: python was not found on PATH)"
+    ) in result.output
+    assert "2) make test   <- Makefile\n" in result.output
+    assert "Verification   make test  (this run only, not saved)" in result.output
+    assert "Use it anyway?" not in result.output
+
+
+def test_with_no_runnable_suggestion_the_default_is_typing_a_command(
+    monkeypatch, project, calls
+):
+    (project / "pyproject.toml").write_text("pytest\n")
+    (project / "uv.lock").write_text("version = 1\n")
+    _only_programs(monkeypatch, "uv")
+
+    result = _start(
+        monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
+        input="\nuv run --locked python -m pytest -q\nn\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "e.g. uv run --locked python -m pytest -q)" in result.output
+    assert "Verification   uv run --locked python -m pytest -q  (this run" in result.output
+
+
+def test_a_declined_command_returns_to_the_menu_and_is_not_used(
+    monkeypatch, project, calls
+):
+    (project / "pyproject.toml").write_text("pytest\n")
+    _only_programs(monkeypatch, "make")
+
+    replaced = _start(
+        # --yes answers "Run it?" only, not this question
+        monkeypatch, ["--task", "t", "--yes"], ready=_ready("codex"), interactive=True,
+        # suggestion, declined; typed, declined; typed, saved; no diff; no apply
+        input="1\nn\n2\nnope\nn\n2\nmake check\ny\nn\nn\n",
+    )
+
+    assert replaced.exit_code == 0, replaced.output
+    assert replaced.output.count("Use it anyway?") == 2
+    assert "This command may not run: nope was not found on PATH." in replaced.output
+    assert load_config_at(toml_path()).gate.commands == ["make check"]
+    assert len(calls["run"]) == 1
+
+
+def test_declining_then_skipping_runs_without_verification(monkeypatch, project, calls):
+    (project / "pyproject.toml").write_text("pytest\n")
+    _only_programs(monkeypatch)
+
+    result = _start(
+        monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
+        input="1\nn\n3\ny\nn\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Verification   none" in result.output
+    assert not toml_path().exists()
+    assert calls["run"][0]["gate_env"] is None
+
+
+def test_a_command_can_be_used_anyway_and_the_screen_still_warns(
+    monkeypatch, project, calls
+):
+    _only_programs(monkeypatch)
+
+    result = _start(
+        monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
+        input="1\nlater\ny\nn\ny\nn\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "warning: later: later was not found on PATH" in result.output
+    assert json.loads(calls["run"][0]["gate_env"]) == ["later"]
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_command_returns_to_the_menu(monkeypatch, project, calls, blank):
+    result = _start(
+        monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
+        input=f"1\n{blank}\n2\nn\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("How should each result be verified?") == 2
+    assert "Verification   none" in result.output
+
+
+@pytest.mark.parametrize("flag, runs", [("--dry-run", 0), ("--yes", 1)])
+def test_a_configured_gate_that_cannot_run_warns_and_does_not_block(
+    monkeypatch, project, calls, flag, runs
+):
+    toml_path().write_text('[gate]\ncommands = ["make test", "absent --all"]\n')
+    _only_programs(monkeypatch, "make")
+
+    result = _start(monkeypatch, ["--task", "t", flag], ready=_ready("codex"))
+
+    assert result.exit_code == 0, result.output
+    assert "warning: absent --all: absent was not found on PATH" in result.output
+    assert "warning: make" not in result.output
+    assert len(calls["run"]) == runs
+
+
+def test_problem_looks_programs_up_on_path_without_starting_them(tmp_path, monkeypatch):
+    check = _stub(tmp_path / "bin", "check")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+
+    assert gate_command_problem("check --all") is None
+    assert gate_command_problem("absent") == "absent was not found on PATH"
+    _assert_never_started(check)
+
+
+@pytest.mark.parametrize("path", ["rel:/nowhere", "/nowhere:", ""])
+def test_problem_is_unknown_when_path_looks_into_the_worktree(monkeypatch, path):
+    monkeypatch.setenv("PATH", path)
+    assert gate_command_problem("absent") is None
+
+
+def test_problem_reads_the_command_line(monkeypatch):
+    monkeypatch.setenv("PATH", "/nowhere")
+    assert gate_command_problem("./made-by-the-agent.sh") is None
+    assert "cannot be parsed" in gate_command_problem("sh 'open")
+    assert gate_command_problem("  ") == "it is empty"
+    assert "\x1b" not in gate_command_problem("bad\x1b[31m")
+
+
+def test_problem_names_syncmills_own_python_without_pytest(tmp_path, monkeypatch):
+    own, other = tmp_path / "own", tmp_path / "other"
+    own_python = _stub(own / "bin", "python")
+    _stub(other / "bin", "python")
+    # Found on the import path but never imported: its body would raise.
+    (tmp_path / "mods" / "pytest").mkdir(parents=True)
+    (tmp_path / "mods" / "pytest" / "__init__.py").write_text("raise SystemExit(3)\n")
+    monkeypatch.setattr(sys, "prefix", str(own))
+    monkeypatch.setattr(sys, "base_prefix", "/base")
+    monkeypatch.setenv("PATH", str(own / "bin"))
+    command = "python -m pytest -q"
+
+    with monkeypatch.context() as patch:
+        patch.delitem(sys.modules, "pytest")
+        patch.setattr(sys, "path", [str(tmp_path / "empty")])
+        assert "has no pytest" in gate_command_problem(command)
+        assert gate_command_problem("python -m unittest") is None
+        # Settled by the first directory, whatever a later relative entry holds.
+        patch.setenv("PATH", f"{own / 'bin'}:.")
+        assert "has no pytest" in gate_command_problem(command)
+        patch.setenv("PATH", f".:{own / 'bin'}")
+        assert gate_command_problem(command) is None
+        patch.setenv("PATH", str(own / "bin"))
+        patch.setattr(sys, "path", [str(tmp_path / "mods")])
+        assert gate_command_problem(command) is None
+        patch.setattr(sys, "path", [str(tmp_path / "empty")])
+        patch.setenv("PATH", str(other / "bin"))
+        assert gate_command_problem(command) is None
+        patch.setenv("PATH", str(own / "bin"))
+        patch.setattr(sys, "base_prefix", str(own))  # not a virtual environment
+        assert gate_command_problem(command) is None
+
+    def no_spec(name):
+        raise ValueError("pytest.__spec__ is None")
+
+    monkeypatch.setattr(start_module.importlib.util, "find_spec", no_spec)
+    assert gate_command_problem(command) is None
+    _assert_never_started(own_python)
+
+
+@pytest.mark.parametrize(
+    "lock, uv", [("file", True), (None, False), ("dir", False), ("link", False), ("case", False)]
+)
+def test_the_typed_example_follows_a_real_uv_lock(tmp_path, lock, uv):
+    (tmp_path / "pyproject.toml").write_text("pytest\n")
+    if lock == "file":
+        (tmp_path / "uv.lock").write_text("version = 1\n")
+    elif lock == "dir":
+        (tmp_path / "uv.lock").mkdir()
+    elif lock == "link":
+        (tmp_path / "real").write_text("version = 1\n")
+        (tmp_path / "uv.lock").symlink_to(tmp_path / "real")
+    elif lock == "case":
+        (tmp_path / "UV.LOCK").write_text("version = 1\n")
+
+    assert example_gate_command(tmp_path) == (
+        "uv run --locked python -m pytest -q" if uv else "python -m pytest -q"
+    )
+    # never a numbered suggestion
+    assert [s.command for s in discover_gate_commands(tmp_path)] == ["python -m pytest -q"]
