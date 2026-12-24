@@ -30,6 +30,8 @@ python examples/strategy_selfbench/run_selfbench.py --dry-run
 python examples/strategy_selfbench/run_selfbench.py --arms solo,compete,decompose
 #    re-running the same command resumes: completed cells are skipped
 #    an agent CLI you do not have installed: add --disable-agent kimi-code
+#    agents that are logged in, or allowed to edit, only through your home
+#    directory: add --ambient-home (see "The agents' home" below)
 ```
 
 Results land in `results.jsonl` (one row per task × arm with its `outcome`,
@@ -81,7 +83,8 @@ compete, leaves no trace.
 
 The file opens with an experiment header: a digest of the loaded corpus, the
 argv of every arm in `ARMS`, `--timeout`, the grader's timeout and the
-launcher, and the agents left out with `--disable-agent`. A resume must
+launcher, the agents left out with `--disable-agent`, and, for an
+`--ambient-home` sweep, that mode. A resume must
 match it exactly, so editing a task's check, an arm,
 or the timeout and re-running into the same file is refused rather than
 reported with the old cells' verdicts. Use a new `--out` for the new
@@ -90,7 +93,8 @@ since nothing records what produced it. Selecting a different subset of arms
 is still a resume. The header does not cover everything a verdict depends
 on: a new agent CLI version or model behind the same argv, a change to
 syncmill itself, to the grading wrapper, or to the Python that runs the checks
-all resume as the same experiment.
+all resume as the same experiment. So does a change to what your home holds
+under `--ambient-home`: the header records the mode, not the settings.
 
 A check that hangs grades as a failure, not as a crash — agent-written code
 loops sometimes, and one such task used to end the whole sweep. A launcher that
@@ -126,12 +130,44 @@ the code can still reach the filesystem and the network. Run the sweep with
 agents you would already trust to write into this repo, or put the whole thing
 in a container.
 
-Each cell runs with its own `HOME` and its own syncmill/memtomem state
-directories. That is not only hygiene: syncmill copies a successful result —
-prompt and output included — into the shared namespace, and the sweep runs one
-prompt through three arms in a row, so on the ambient store the second arm can
-retrieve the first arm's answer. Provider credentials are the one thing passed
-through, since without them no agent runs.
+Each cell runs with its own `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` and
+its own syncmill/memtomem state directories. That is not only hygiene: syncmill
+copies a successful result — prompt and output included — into the shared
+namespace, and the sweep runs one prompt through three arms in a row, so on the
+ambient store the second arm can retrieve the first arm's answer. Ambient
+`SYNCMILL_*` and `MEMTOMEM_*` variables are dropped. The rest of your
+environment is passed through: provider credentials, since without them no
+agent runs, and with them everything else you have exported, including a
+variable that points an agent at its own configuration (`CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`) or cache.
+
+## The agents' home
+
+A scratch home suits agents that take everything from the environment. A
+developer's usually do not: the CLIs keep a subscription login under the home,
+and Claude Code takes its permission to edit from `~/.claude/settings.json`,
+because syncmill passes it no permission flag. On a scratch home the first
+shows as agents that exit as not logged in, and the second as a Claude that
+authenticates with an API key and is then refused every write, so each cell is
+scored `wrong-answer` ("completed without changes"). Neither table says
+anything about a strategy.
+
+`--ambient-home` runs the agents on the home the sweep was started from. The
+wrapper that launches each agent restores exactly `HOME`, `XDG_CONFIG_HOME` and
+`XDG_STATE_HOME` (unsetting the last two if you have none, or an empty one) and nothing else.
+The three must be absolute paths, since each agent starts in its own worktree.
+syncmill itself keeps the scratch home in both modes, so its memtomem
+configuration, its state and its own git commands do not read yours.
+
+What it costs: the agents run with whatever your home configures for them —
+global instructions, hooks, plugins, MCP servers — and write their session
+history, and any memory those tools keep, back into it. All of that persists
+across cells and arms, so the arms are only as independent as your setup
+leaves them, and the agents' own git commands read your global git config.
+
+A results file belongs to one mode. Resuming an isolated file with
+`--ambient-home`, or the reverse, is refused; files written before the flag
+existed are isolated ones and resume as before.
 
 ## Reading the numbers honestly
 

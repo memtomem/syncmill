@@ -455,8 +455,53 @@ def resolve_agents(disabled: tuple[str, ...]) -> dict[str, str]:
     return found
 
 
-def write_shims(state_dir: Path, agents: dict[str, str]) -> Path:
-    """One receipt-writing stand-in per agent binary, in the cell's own state."""
+# The variables `cell_env` replaces, and so the ones `--ambient-home` gives back
+# to an agent. Nothing else is restored.
+_AGENT_HOME_VARS = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
+
+
+def ambient_agent_home() -> list[str]:
+    """Shell lines that give an agent the home this sweep was started with.
+
+    Agent CLIs keep their login and their tool permissions under the home. On a
+    scratch one they are logged out, and a Claude that does authenticate (an API
+    key in the environment) is refused every write, so the cell is graded as a
+    wrong answer no agent was allowed to give.
+
+    The lines go into each agent's wrapper, not into the cell's environment:
+    syncmill itself stays on the scratch home, so its memtomem configuration
+    and its own git commands never read the developer's.
+    """
+    if not os.environ.get("HOME"):
+        raise SystemExit("--ambient-home needs HOME set where the sweep starts")
+    lines = []
+    for name in _AGENT_HOME_VARS:
+        value = os.environ.get(name)
+        # syncmill starts each agent in that agent's worktree, so a relative
+        # value would name a directory there and not the one it names here.
+        if value and not os.path.isabs(value):
+            raise SystemExit(
+                f"--ambient-home needs an absolute {name}; {value!r} would be "
+                "resolved inside each agent's worktree"
+            )
+        # An empty XDG value means the same as none, and unsetting it keeps
+        # "absolute or absent" true of everything an agent is handed.
+        if not value:
+            lines.append(f"unset {name}")
+        else:
+            lines.append(f"{name}={shlex.quote(value)}; export {name}")
+    return lines
+
+
+def write_shims(
+    state_dir: Path, agents: dict[str, str], agent_home: list[str] | None = None,
+) -> Path:
+    """One receipt-writing stand-in per agent binary, in the cell's own state.
+
+    `agent_home` (`ambient_agent_home`) is written into each wrapper ahead of
+    the exec, so the mode is part of the file syncmill launches: there is no
+    second file whose absence would quietly run an agent on the scratch home.
+    """
     shim_dir = state_dir / "shim"
     shim_dir.mkdir(parents=True, exist_ok=True)
     script = shim_dir / "_shim.py"
@@ -467,7 +512,8 @@ def write_shims(state_dir: Path, agents: dict[str, str]) -> Path:
         # -I: the agent's PYTHON* variables must not change how the shim runs.
         argv = [sys.executable, "-I", str(script), binary, real, str(receipts),
                 str(shim_dir)]
-        wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n',
+        restore = "".join(f"{line}\n" for line in agent_home or ())
+        wrapper.write_text(f'#!/bin/sh\n{restore}exec {shlex.join(argv)} "$@"\n',
                            encoding="utf-8")
         wrapper.chmod(0o755)
     return shim_dir
@@ -667,6 +713,7 @@ def seed_repo(wd: Path, task: dict) -> None:
 
 def experiment_fingerprint(
     tasks: list[dict], timeout_s: int, disabled: tuple[str, ...] = (),
+    ambient_home: bool = False,
 ) -> dict:
     """The experiment's settings a resume has to match.
 
@@ -678,15 +725,19 @@ def experiment_fingerprint(
     reformatting the file changes no verdict. Every arm in ARMS is recorded, not
     only the selected ones, so a resume may select a different subset while an
     edit to any arm still counts. The agents left out with --disable-agent are
-    part of it: compete without kimi is a different contest.
+    part of it: compete without kimi is a different contest. So is the home the
+    agents run on (`--ambient-home`): one with the developer's instructions,
+    hooks and permissions is not the scratch one.
 
     It is not everything a verdict depends on. The agents' versions and models,
     syncmill's own code, the grading wrapper and the Python that runs the checks
     are all absent, and a change to any of them resumes as the same experiment.
+    Under `--ambient-home` so is what the real home holds: only the mode is
+    recorded, not the settings found there.
     """
     corpus = json.dumps(tasks, sort_keys=True, ensure_ascii=False,
                         separators=(",", ":"))
-    return {
+    fingerprint = {
         "format": 2,
         "corpus_sha256": hashlib.sha256(corpus.encode("utf-8")).hexdigest(),
         "arms": {name: list(argv) for name, argv in sorted(ARMS.items())},
@@ -695,6 +746,11 @@ def experiment_fingerprint(
         "launcher": list(SYNCMILL),
         "disabled_agents": sorted(disabled),
     }
+    # Present only for an ambient sweep, so the header of an isolated one is the
+    # one every existing results file already carries and those still resume.
+    if ambient_home:
+        fingerprint["agent_home"] = "ambient"
+    return fingerprint
 
 
 def _header_of(line: str) -> dict | None:
@@ -816,12 +872,16 @@ def append_record(out_path: Path, record: dict) -> None:
 def bench(
     arms: list[str], timeout_s: int, out_path: Path, dry_run: bool, *,
     disabled: tuple[str, ...] = (), agents: dict[str, str] | None = None,
+    ambient_home: bool = False,
 ) -> int:
     """Run every (task, arm) cell not already in `out_path`.
 
     `agents` maps each enabled agent binary to the real one (`resolve_agents`);
     a shim for each records the launches a cell is classified by. Callers that
     pass none get no shims, and a cell counts only the receipts it finds.
+
+    `ambient_home` runs the agents, and only the agents, on the home the sweep
+    was started with. The shims are what apply it, so it needs `agents`.
     """
     agents = agents or {}
     tasks = load_tasks()
@@ -840,16 +900,34 @@ def bench(
             print(f"[{task['id']} × {arm}] "
                   + 'cd "$SCRATCH" && ' + shlex.join(argv) + ' "$SCRATCH/winner.patch"')
         print(f"\n{len(plan)} runs planned; nothing executed (--dry-run)")
-        print("note: a real sweep also isolates each cell's HOME and syncmill "
-              "state and records agent launches through PATH shims; these "
-              "lines use your ambient configuration")
+        if ambient_home:
+            print("note: a real sweep also isolates syncmill's HOME and state in "
+                  "each cell, runs the agents on the home this command was "
+                  "started with (--ambient-home) and records agent launches "
+                  "through PATH shims; these lines use your ambient configuration")
+        else:
+            print("note: a real sweep also isolates each cell's HOME and syncmill "
+                  "state and records agent launches through PATH shims; these "
+                  "lines use your ambient configuration")
         return 0
+
+    # Read once, before the results file is claimed: a sweep that cannot apply
+    # the mode must not leave a header saying it did.
+    agent_home = None
+    if ambient_home:
+        if not agents:
+            raise SystemExit(
+                "--ambient-home is applied by the agent shims, and this sweep "
+                "resolved no agents to shim"
+            )
+        agent_home = ambient_agent_home()
 
     # Written as each run finishes, not at the end. A full sweep is 24 agent
     # runs at up to --timeout each; a crash, a hang, or a Ctrl-C on hour three
     # used to leave nothing behind at all — and then truncating the file on the
     # next start deleted exactly what the incremental write had preserved.
-    claim_results_file(out_path, experiment_fingerprint(tasks, timeout_s, disabled))
+    claim_results_file(
+        out_path, experiment_fingerprint(tasks, timeout_s, disabled, ambient_home))
     results = load_results(out_path)
     done = {(r["task"], r["arm"]) for r in results}
     if done:
@@ -869,7 +947,7 @@ def bench(
             patch = cell / "winner.patch"
             state = cell / "state"
             receipts = state / _RECEIPTS
-            shim_dir = write_shims(state, agents) if agents else None
+            shim_dir = write_shims(state, agents, agent_home) if agents else None
             t0 = time.monotonic()
             popen_kwargs: dict = {}
             if hasattr(os, "setsid"):
@@ -1033,6 +1111,9 @@ def main() -> int:
     ap.add_argument("--disable-agent", action="append", default=[], metavar="ID",
                     choices=sorted(_AGENT_BINARIES),
                     help="leave an agent out of every cell (repeatable)")
+    ap.add_argument("--ambient-home", action="store_true",
+                    help="run the agents on your real HOME (their logins and "
+                         "permissions); syncmill itself stays isolated")
     ap.add_argument("--validate-checks", action="store_true")
     args = ap.parse_args()
 
@@ -1057,7 +1138,8 @@ def main() -> int:
         preflight_launcher()
         agents = resolve_agents(disabled)
     return bench(arms, args.timeout, args.out, args.dry_run,
-                 disabled=disabled, agents=agents)
+                 disabled=disabled, agents=agents,
+                 ambient_home=args.ambient_home)
 
 
 if __name__ == "__main__":
