@@ -172,6 +172,7 @@ from syncmill.session import (
     stop_sessions,
 )
 from syncmill.strategies import CONCURRENT_STRATEGIES, available_strategies
+from syncmill.strategies.base import progress_to
 from syncmill.supervisor import Supervisor, _matched_order
 from syncmill.teamfile import (
     TeamFileError,
@@ -199,6 +200,7 @@ from syncmill.terminal import (
     shell_arg,
 )
 from syncmill.worktree import (
+    _RECOVERY_MARKER,
     WorkspaceError,
     _run_git,
     capture_repository_snapshot,
@@ -2629,6 +2631,51 @@ def recover_run(
         raise SystemExit(1)
 
 
+def _echo_progress(message: str) -> None:
+    """A strategy's progress line; stderr, so stdout stays the result."""
+    echo(f"[syncmill] {_shown(message)}", err=True)
+
+
+def _explain_interrupt(supervisor: Supervisor, repo: str | None) -> None:
+    """After a Ctrl-C: where the agents' work is and how to delete it.
+
+    The path comes first, because finding out whether ``recover`` would see the
+    workspace reads configuration and asks Git. ``run`` and ``recover`` do not
+    always read the same configuration (a subdirectory, SYNCMILL_REPO_ROOT), so
+    the command is printed only when it would find this workspace.
+    """
+    workspace = supervisor.recovery_workspace
+    if workspace is None or not workspace.is_dir():
+        return
+    echo("Interrupted. No agent changes were applied to your checkout.", err=True)
+    echo(
+        f"The agents' working copies, if any, are under {_shown(workspace / 'worktrees')}",
+        err=True,
+    )
+    if not (workspace / _RECOVERY_MARKER).is_file():
+        echo("Copy what you need now: a later run may delete it.", err=True)
+        return
+    try:
+        _, config = _target_project_config(Path(repo or "."))
+        found = any(
+            ws.path.resolve() == workspace.resolve()
+            for ws in list_retained_workspaces(Path(config.workspace.root))
+        )
+    except (click.ClickException, OSError, RuntimeError, ValueError):
+        found = False
+    if not found:
+        echo("They are not deleted automatically.", err=True)
+        return
+    options = ["--discard", workspace.name]
+    if repo is not None:
+        options += ["--repo", repo]
+    echo(
+        "Delete them when you no longer need them: "
+        + printable_command("syncmill", "recover", options=options),
+        err=True,
+    )
+
+
 @cli.command("continue")
 @click.argument("run_id")
 @click.argument("prompt")
@@ -2694,15 +2741,16 @@ def continue_run(run_id: str, prompt: str, repo: Path, fork: bool) -> None:
     supervisor = Supervisor(config)
     task = Task(prompt=prompt)
     try:
-        result = supervisor.run(
-            task,
-            agent_id=agent_id,
-            resume_session_id=session_id,
-            parent_run_id=run_id,
-            seed_patch=seed_patch,
-            fork_session=fork,
-            inherited_routing=inherited_routing,
-        )
+        with progress_to(_echo_progress):
+            result = supervisor.run(
+                task,
+                agent_id=agent_id,
+                resume_session_id=session_id,
+                parent_run_id=run_id,
+                seed_patch=seed_patch,
+                fork_session=fork,
+                inherited_routing=inherited_routing,
+            )
         echo()
         exit_code = render_task_result(result)
         if supervisor.last_routing_decision is not None:
@@ -2719,6 +2767,9 @@ def continue_run(run_id: str, prompt: str, repo: Path, fork: bool) -> None:
                 echo("[syncmill] apply: " + printable_command("syncmill", "apply", args=[result.run_id]))
         if exit_code:
             raise click.exceptions.Exit(exit_code)
+    except KeyboardInterrupt:
+        _explain_interrupt(supervisor, None if repo == Path(".") else str(repo))
+        raise
     finally:
         supervisor.close()
         close_event_loop()
@@ -5613,13 +5664,14 @@ def run(
             }.get(config.default_strategy, "priority fallback")
             echo(f"[syncmill] Agents: {shown} ({mode}){suffix}")
 
-        result = supervisor.run(
-            task,
-            agent_id=agent,
-            exclude=exclude_set,
-            difficulty=difficulty,
-            lessons=lesson_texts,
-        )
+        with progress_to(_echo_progress):
+            result = supervisor.run(
+                task,
+                agent_id=agent,
+                exclude=exclude_set,
+                difficulty=difficulty,
+                lessons=lesson_texts,
+            )
 
         # Surface a degraded model-routing classifier like memory/breaker — the
         # observe recommendation is advisory, so the run went ahead without it.
@@ -5694,6 +5746,9 @@ def run(
             )
         if exit_code != 0:
             sys.exit(exit_code)
+    except KeyboardInterrupt:
+        _explain_interrupt(supervisor, repo)
+        raise
     finally:
         supervisor.close()
         close_event_loop()

@@ -15,12 +15,13 @@ would create an import cycle.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import os
 import re
 import select
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -47,6 +48,7 @@ from syncmill.models import (
     denial_summary,
 )
 from syncmill.monitor import Monitor
+from syncmill.start import format_duration
 from syncmill.tracer import SpanRecord, Tracer
 from syncmill.worktree import (
     PatchCaptureError,
@@ -526,6 +528,66 @@ def _gate_accepts(
     result.patch = None
     result.capture_error = None
     return False
+
+
+# ── Progress lines ───────────────────────────────────────────────────────
+
+_PROGRESS: contextvars.ContextVar[Callable[[str], None] | None] = (
+    contextvars.ContextVar("syncmill_progress", default=None)
+)
+
+#: How much of an agent's error a progress line quotes.
+_PROGRESS_REASON_CHARS = 200
+
+
+@contextlib.contextmanager
+def progress_to(callback: Callable[[str], None]) -> Iterator[None]:
+    """Hand the sequential strategies' progress lines to ``callback``.
+
+    Ambient, like ``stream_to``: neither ``Strategy.execute`` nor an agent knows
+    about it. The callback runs on the orchestration thread, between agent
+    calls, and gets unescaped text.
+    """
+    token = _PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _PROGRESS.reset(token)
+
+
+def _progress(message: str) -> None:
+    """Report one line; a no-op without a listener. A listener's error never
+    fails the run, but a Ctrl-C that lands in it must stop the run, so only
+    ``Exception`` is caught."""
+    callback = _PROGRESS.get()
+    if callback is None:
+        return
+    try:
+        callback(message)
+    except Exception:
+        logger.debug("progress listener failed", exc_info=True)
+
+
+def _progress_skipped(agents: list[AgentRunner], runnable: list[AgentRunner]) -> None:
+    """Name the agents ``_breaker_runnable`` dropped."""
+    kept = {agent.agent_id for agent in runnable}
+    for agent in agents:
+        if agent.agent_id not in kept:
+            _progress(f"{agent.agent_id} skipped: its circuit breaker is open")
+
+
+def _progress_started(agent_id: str, timeout: int) -> None:
+    _progress(f"{agent_id} started (limit {format_duration(timeout)})")
+
+
+def _progress_fallback(result: TaskResult, agent_id: str, next_id: str) -> None:
+    """Why this attempt did not win, and who runs next. Quotes the first line
+    of the agent's own error, the text a run where every agent fails prints."""
+    lines = (line.strip() for line in (result.error or "").splitlines())
+    reason = next((line for line in lines if line), f"exit code {result.exit_code}")
+    if len(reason) > _PROGRESS_REASON_CHARS:
+        reason = reason[:_PROGRESS_REASON_CHARS] + "…"
+    _progress(f"{agent_id} failed: {reason}; trying {next_id}")
 
 
 def _breaker_runnable(

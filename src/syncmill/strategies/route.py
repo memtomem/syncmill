@@ -21,6 +21,9 @@ from syncmill.strategies.base import (
     _enrich_prompt,
     _gate_accepts,
     _gate_span,
+    _progress_fallback,
+    _progress_skipped,
+    _progress_started,
     _trace_attempt,
     _trace_record,
 )
@@ -49,6 +52,7 @@ class RouteStrategy:
         runnable = _breaker_runnable(agents, breaker)
         if not runnable:
             return _breaker_all_open_failure(task, agents)
+        _progress_skipped(agents, runnable)
 
         # Search memory for relevant context
         enriched_prompt = _enrich_prompt(
@@ -70,6 +74,7 @@ class RouteStrategy:
             # files_changed reflects only its own work.
             worktree = pool.acquire(agent.agent_id)
             timeout = config.agent_config(agent.agent_id).timeout_seconds
+            _progress_started(agent.agent_id, timeout)
             result = agent.execute(
                 prompt=enriched_prompt,
                 workdir=worktree.path,
@@ -124,6 +129,8 @@ class RouteStrategy:
             if accepted:
                 return result
             errors.append(result)
+            if i + 1 < len(runnable):
+                _progress_fallback(result, agent.agent_id, runnable[i + 1].agent_id)
             prev_node = node_id
 
         # All agents failed (or failed the gate) — return aggregate error
