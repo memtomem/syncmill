@@ -947,7 +947,10 @@ def _choose_gate(
             return [], "none", False
         if choice == own:
             example = example_gate_command(repo_path)
-            command = click.prompt(f"Command (run without a shell, e.g. {example})").strip()
+            command = click.prompt(
+                f"Command (run without a shell, e.g. {example})",
+                default="", show_default=False,
+            ).strip()
             if not command:
                 continue  # only the skip choice turns verification off
         else:

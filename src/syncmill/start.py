@@ -118,12 +118,16 @@ def _find_program(name: str) -> str | None:
     ``None`` when no directory on PATH has it.
 
     A relative or empty PATH entry is looked up in the worktree, whose content
-    is not known before the agents ran.
+    is not known before the agents ran, so the answer is open from the first
+    such entry on; an earlier directory that has the program settles it.
     """
-    directories = os.get_exec_path()
-    if not all(os.path.isabs(directory) for directory in directories):
-        return ""
-    return shutil.which(name, path=os.pathsep.join(directories))
+    for directory in os.get_exec_path():
+        if not os.path.isabs(directory):
+            return ""
+        found = shutil.which(name, path=directory)
+        if found is not None:
+            return found
+    return None
 
 
 def _is_own_environment(program: str) -> bool:

@@ -1088,14 +1088,16 @@ def test_a_command_can_be_used_anyway_and_the_screen_still_warns(
     assert json.loads(calls["run"][0]["gate_env"]) == ["later"]
 
 
-def test_a_blank_command_returns_to_the_menu(monkeypatch, project, calls):
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_command_returns_to_the_menu(monkeypatch, project, calls, blank):
     result = _start(
         monkeypatch, ["--task", "t"], ready=_ready("codex"), interactive=True,
-        input="1\n   \n2\nn\n",
+        input=f"1\n{blank}\n2\nn\n",
     )
 
     assert result.exit_code == 0, result.output
     assert result.output.count("How should each result be verified?") == 2
+    assert "Verification   none" in result.output
 
 
 @pytest.mark.parametrize("flag, runs", [("--dry-run", 0), ("--yes", 1)])
@@ -1153,6 +1155,12 @@ def test_problem_names_syncmills_own_python_without_pytest(tmp_path, monkeypatch
         patch.setattr(sys, "path", [str(tmp_path / "empty")])
         assert "has no pytest" in gate_command_problem(command)
         assert gate_command_problem("python -m unittest") is None
+        # Settled by the first directory, whatever a later relative entry holds.
+        patch.setenv("PATH", f"{own / 'bin'}:.")
+        assert "has no pytest" in gate_command_problem(command)
+        patch.setenv("PATH", f".:{own / 'bin'}")
+        assert gate_command_problem(command) is None
+        patch.setenv("PATH", str(own / "bin"))
         patch.setattr(sys, "path", [str(tmp_path / "mods")])
         assert gate_command_problem(command) is None
         patch.setattr(sys, "path", [str(tmp_path / "empty")])
