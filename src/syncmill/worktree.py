@@ -145,6 +145,25 @@ def git_apply_argv(*flags: str) -> list[str]:
     return ["git", "apply", *flags, "--binary", "--whitespace=nowarn", "-"]
 
 
+def git_diff_argv(*args: str) -> list[str]:
+    """Argv for a diff that is stored or judged, whatever the user's Git shows.
+
+    ``git diff`` follows settings made for reading: an external diff program, a
+    text conversion or colors leave a patch that cannot be applied, and
+    ``diff.ignoreSubmodules`` hides a nested repository. Each option here undoes
+    one such setting, and with Git's defaults the output is the same bytes as
+    without them. ``GIT_DIFF_OPTS`` beats ``-U``, so a caller that needs an
+    applicable patch must also drop it from the environment.
+
+    Not for :func:`repository_fingerprint`, whose output is a persisted contract.
+    """
+    return [
+        "git", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--ignore-submodules=none", "--submodule=short",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U3", "-O/dev/null", *args,
+    ]
+
+
 @dataclass
 class Worktree:
     path: Path
@@ -258,23 +277,25 @@ def capture_changes(
                 workdir, git_dir, {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             )
 
-            def run(*args: str) -> bytes:
+            env.pop("GIT_DIFF_OPTS", None)
+
+            def run(*argv: str) -> bytes:
                 proc = _run_git(
-                    ["git", *args], cwd=str(workdir), env=env,
+                    list(argv), cwd=str(workdir), env=env,
                     capture_output=True, timeout=120.0,
                 )
                 if proc.returncode != 0:
                     raise command_error(
                         PatchCaptureError,
-                        f"patch capture failed: git {' '.join(args)}",
+                        f"patch capture failed: {' '.join(argv)}",
                         proc.stderr.decode(errors="replace"),
                     )
                 return proc.stdout
 
-            run("read-tree", base)
-            run("add", "-A")
-            names = run("diff", "--cached", "--name-only", "-z", base)
-            patch = run("diff", "--cached", "--binary", base).decode(
+            run("git", "read-tree", base)
+            run("git", "add", "-A")
+            names = run(*git_diff_argv("--cached", "--name-only", "-z", base))
+            patch = run(*git_diff_argv("--cached", "--binary", base)).decode(
                 "utf-8", errors="surrogateescape"
             )
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))

@@ -155,6 +155,15 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- A successful run no longer loses its work to the user's Git diff settings
+  (#334). With `color.ui = always`, `diff.external`, `diff.noprefix`,
+  `diff.context = 0`, a diff driver's `textconv` or `command`, or
+  `GIT_EXTERNAL_DIFF` / `GIT_DIFF_OPTS` set, the run ended `Completed` but
+  stored a patch `syncmill apply` could not use, after its worktree was
+  removed. `diff.ignoreSubmodules = all` hid a Git repository the agent had
+  created. Patches are now captured the same way whatever these settings say,
+  and a `judge` selection reads the same diff. With Git's defaults the patch
+  is unchanged. Patches stored before this fix are not repaired.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.
