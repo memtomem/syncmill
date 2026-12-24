@@ -356,6 +356,7 @@ uv run --project "$SYNCMILL_SRC" syncmill run \
 ```text
 [syncmill] Executing task 1a2b3c4d...
 [syncmill] Agent: codex (forced, no fallback)
+[syncmill] codex started (limit 2 min)
 
 [codex] Completed in 42.1s
 [syncmill] Unverified: no quality gate ran on this result. To check results, add commands under [gate] in syncmill.toml.
@@ -713,6 +714,27 @@ uv run --project "$SYNCMILL_SRC" syncmill run "<할 일>" [옵션]
 > 여러 줄 프롬프트는 `--prompt-file task.md`(또는 stdin은 `--prompt-file -`)가
 > 편해요. 위치 인자 프롬프트와는 동시에 쓸 수 없고, `room create`/`room round`도
 > 같은 플래그를 받아요.
+
+`route`(기본)와 `pipeline`에서 `run`과 `continue`는 어떤 에이전트가 시작했는지와 제한 시간을
+stderr로 알려 줘요. `route`에서는 앞 에이전트가 왜 안 됐고 다음에 누구를 시도하는지도 나와요.
+
+```text
+[syncmill] claude started (limit 45 min)
+[syncmill] claude failed: usage limit reached; trying codex
+[syncmill] codex started (limit 45 min)
+```
+
+이유는 에이전트가 낸 오류나 품질 게이트 판정에서 비어 있지 않은 첫 줄이고, 200자에서 잘려요.
+게이트 판정에는 실패한 게이트 명령이 들어가요. 그래서 다음 에이전트가 성공해도 이런 내용이 CI
+로그에 남을 수 있어요. 서킷 브레이커가 열려 건너뛴 에이전트도 이름이 나와요. 에이전트가 일하는 동안에는 이 줄들
+사이에 아무것도 나오지 않아요. 동시 전략은 `--monitor`로 실시간으로 볼 수 있어요.
+
+Ctrl-C를 누르면 에이전트를 멈추고 종료 코드 1로 끝나며, 내 체크아웃에는 아무것도 적용하지 않아요.
+작업 공간이 만들어진 뒤였다면 에이전트의 작업 사본이 어디 있는지와 지우는 명령
+(`syncmill recover --discard`)을 보여 줘요. 직접 지울 때까지 남아 있어요. 이 명령은 저장소 루트의
+설정을 읽어요. 별도의 `syncmill.toml`이 있는 하위 폴더에서 실행했다면 작업 공간을 못 찾을 수 있고,
+그때는 아무것도 지우지 않아요. 명령 대신 필요한 것을 지금 복사하라는 안내가 나오면, 보존 표시를
+남기지 못한 것이라 다음 실행이 지울 수 있어요.
 
 `apply --detach`, `room round --detach` 같은 분리 백그라운드 worker는 POSIX의
 프로세스·파일 잠금 기능이 필요합니다. 비 POSIX 환경에서는 foreground 실행을 사용하세요.

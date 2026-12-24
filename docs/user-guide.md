@@ -341,6 +341,7 @@ Successful output has this shape:
 ```text
 [syncmill] Executing task 1a2b3c4d...
 [syncmill] Agent: codex (forced, no fallback)
+[syncmill] codex started (limit 2 min)
 
 [codex] Completed in 42.1s
 [syncmill] Unverified: no quality gate ran on this result. To check results, add commands under [gate] in syncmill.toml.
@@ -741,6 +742,30 @@ The prompt is a positional argument. To pass a prompt that starts with a dash, u
 For multi-line prompts, `--prompt-file task.md` (or `--prompt-file -` to read
 stdin) avoids shell quoting entirely; it is mutually exclusive with the
 positional prompt. `room create` and `room round` accept the same flag.
+
+With `route` (the default) and `pipeline`, `run` and `continue` say on stderr which agent
+started and its time limit. With `route` they also say why an agent did not win and who is
+tried next:
+
+```text
+[syncmill] claude started (limit 45 min)
+[syncmill] claude failed: usage limit reached; trying codex
+[syncmill] codex started (limit 45 min)
+```
+
+The reason is the first non-blank line, cut at 200 characters, of the agent's own error or
+of the [quality gate](#quality-gates) verdict, which names the failed gate command. So
+either can end up in a CI log even when a later agent succeeds. An agent whose [circuit breaker](#circuit-breaker) is open is
+named as skipped. Between these lines nothing is printed while an agent works; for the
+concurrent strategies `--monitor` shows it live.
+
+Ctrl-C stops the agents, exits 1 and applies nothing to your checkout. If agents had
+workspaces, the message says where their working copies are and gives the
+`syncmill recover --discard` command that deletes them. They stay until you delete them.
+The command reads the repository root's configuration; if you ran from a subdirectory with
+its own `syncmill.toml`, it may not find the workspace, and then deletes nothing. If the
+message says to copy what you need now instead, syncmill could not mark the workspace as
+kept, and a later run may delete it.
 
 Detached background workers such as `apply --detach` and `room round --detach`
 require POSIX process and file-locking primitives. Use foreground execution on
