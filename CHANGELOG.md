@@ -162,9 +162,12 @@ All notable changes to SyncMill are documented here.
   stored a patch `syncmill apply` could not use, after its worktree was
   removed. `diff.ignoreSubmodules = all` left a Git repository the agent had
   created out of the patch; it now appears there as it does by default, as a
-  commit id without its files. Patches are now captured the same way whatever these settings say,
-  and a `judge` selection reads the same diff. With Git's defaults the patch
-  is unchanged. Patches stored before this fix are not repaired.
+  commit id without its files. Patches are now captured the same way whatever
+  these settings say, and the diff a `judge` selection reads uses the same
+  options. With Git's defaults the patch is unchanged. Patches stored before
+  this fix stay as they are. `room repair` from a candidate stored under such
+  a setting can stop with `does not reproduce its patch`; the member's
+  worktree is kept and the room needs recovery.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.

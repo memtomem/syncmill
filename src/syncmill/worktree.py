@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -270,22 +270,10 @@ def pinned_git_env(
     return env
 
 
-def _plain_diff_argv(*args: str) -> list[str]:
-    """How patches were captured before #334: as the user's Git settings say."""
-    return ["git", "diff", *(arg for arg in args if arg != "-U3")]
-
-
 def capture_changes(
-    workdir: Path,
-    base_commit: str | None = None,
-    *,
-    git_dir: Path | None,
-    diff_argv: Callable[..., list[str]] = git_diff_argv,
+    workdir: Path, base_commit: str | None = None, *, git_dir: Path | None
 ) -> CapturedChanges:
-    """Capture a binary patch with a private index; never alter the live index.
-
-    ``diff_argv`` is for :func:`captures_as` alone; every stored patch uses the
-    default."""
+    """Capture a binary patch with a private index; never alter the live index."""
     require_supported_platform()
     base = base_commit or "HEAD"
     try:
@@ -309,8 +297,8 @@ def capture_changes(
 
             run("git", "read-tree", base)
             run("git", "add", "-A")
-            names = run(*diff_argv("--cached", "--name-only", "-z", base))
-            patch = run(*diff_argv("-U3", "--cached", "--binary", base)).decode(
+            names = run(*git_diff_argv("--cached", "--name-only", "-z", base))
+            patch = run(*git_diff_argv("-U3", "--cached", "--binary", base)).decode(
                 "utf-8", errors="surrogateescape"
             )
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))
@@ -321,22 +309,6 @@ def capture_changes(
         raise
     except Exception as exc:
         raise PatchCaptureError(f"patch capture failed: {exc}") from exc
-
-
-def captures_as(worktree: Worktree, patch: bytes) -> bool:
-    """Whether capturing the worktree now gives exactly ``patch``.
-
-    A patch stored before #334 has the shape the user's ``diff.*`` settings gave
-    it, so a mismatch is tried again as those versions captured. Bytes on purpose:
-    such a patch can apply cleanly and still lack or alter files, and then the
-    worktree holds the only good copy.
-    """
-    return any(
-        capture_changes(
-            worktree.path, worktree.base_commit, git_dir=worktree.git_dir, diff_argv=argv
-        ).patch.encode("utf-8", errors="surrogateescape") == patch
-        for argv in (git_diff_argv, _plain_diff_argv)
-    )
 
 
 #: The version new root records are stamped with (#262). A record keeps the
@@ -766,13 +738,23 @@ def _checkout_from_patch(
     return worktree
 
 
-def _checkout_verified(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
+def _checkout_verified(
+    control_repo: Path, worktree: Worktree, patch: bytes, files: Sequence[str]
+) -> None:
     _checkout_from_patch(control_repo, worktree, patch)
-    if not captures_as(worktree, patch):
+    rebuilt = capture_changes(
+        worktree.path, worktree.base_commit, git_dir=worktree.git_dir
+    )
+    if (
+        rebuilt.patch.encode("utf-8", errors="surrogateescape") != patch
+        or list(rebuilt.files) != sorted(files)
+    ):
         raise WorkspaceError(f"worktree {worktree.path} does not reproduce its patch")
 
 
-def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
+def rebuild_worktree(
+    control_repo: Path, worktree: Worktree, patch: bytes, files: Sequence[str]
+) -> None:
     """Replace ``worktree`` with a fresh checkout holding exactly ``patch``.
 
     Same path and branch, so a provider session bound to the path still resumes.
@@ -783,6 +765,8 @@ def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> No
     The patch is proven on a scratch checkout first. A patch can fail to rebuild
     its tree (a commit inside an embedded repository is only a gitlink in it), and
     the old checkout may then hold the only copy of the work, so it stays.
+    ``files`` is the list recorded with the patch: one stored before #334 under a
+    diff driver that prints nothing lacks a file the list still names.
     """
     rehearsal = Worktree(
         worktree.path.with_name(f"{worktree.path.name}-rebuild"),
@@ -792,12 +776,12 @@ def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> No
         base_commit=worktree.base_commit,
     )
     try:
-        _checkout_verified(control_repo, rehearsal, patch)
+        _checkout_verified(control_repo, rehearsal, patch, files)
     finally:
         cleanup_worktree(control_repo, rehearsal)
     if not cleanup_worktree(control_repo, worktree):
         raise WorkspaceError(f"could not remove worktree {worktree.path}")
-    _checkout_verified(control_repo, worktree, patch)
+    _checkout_verified(control_repo, worktree, patch, files)
 
 
 def cleanup_worktree(repo_root: Path, worktree: Worktree) -> bool:

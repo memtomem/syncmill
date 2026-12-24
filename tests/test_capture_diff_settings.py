@@ -139,7 +139,7 @@ def _expected_excerpt(work: Path) -> str:
     ).decode()
 
 
-@pytest.mark.parametrize("setting", [None, "diff.external", "color.ui", "textconv"])
+@pytest.mark.parametrize("setting", [None, "diff.external", "diff.context", "textconv"])
 def test_the_judge_reads_the_stat_and_the_diff_once(edited, isolated_home, setting):
     _, work = edited
     expected = _expected_excerpt(work)

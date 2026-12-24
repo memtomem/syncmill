@@ -69,7 +69,6 @@ from syncmill.worktree import (
     PatchCaptureError,
     WorkspaceError,
     capture_repository_snapshot,
-    captures_as,
     cleanup_worktree,
     fingerprint_matches,
     like_stored,
@@ -5280,6 +5279,7 @@ class RoomCoordinator:
         )
         seed_sessions = {} if cold_sessions else self.store.member_sessions(room_id)
         parent_patch: str | None = None
+        parent_files: list[str] = []
         if target is not None:
             # Peers' stored sessions are not this round's: only the target runs.
             seed_sessions = {
@@ -5293,6 +5293,7 @@ class RoomCoordinator:
             parent_patch = (artifact["patch"] or b"").decode(
                 "utf-8", errors="surrogateescape"
             )
+            parent_files = list(artifact["files_changed"])
         # One private copy of the gate settings: it is what the round records
         # AND what build_gate receives after the fan-out, so the two cannot
         # diverge.
@@ -5477,6 +5478,7 @@ class RoomCoordinator:
                     target.member_id,
                     worktrees[0],
                     parent_patch,
+                    parent_files,
                     existing,
                     reason="the worktree differed from the repair's parent",
                 )
@@ -5665,7 +5667,7 @@ class RoomCoordinator:
                 saved.append(manifest)
                 if report is not None:
                     self._keep_candidate_tree(
-                        room_id, member["member_id"], worktree, patch or "", existing
+                        room_id, member["member_id"], worktree, patch or "", files, existing
                     )
             self.store.publish_checkpoint(room_id, round_row["id"], saved)
             self.store.finish_round(room_id, round_row["id"])
@@ -5710,6 +5712,7 @@ class RoomCoordinator:
         member_id: str,
         worktree: Worktree,
         patch: str,
+        files: list[str],
         workspaces: list[dict[str, Any]],
         *,
         reason: str = "the gate changed the worktree",
@@ -5725,9 +5728,9 @@ class RoomCoordinator:
         try:
             if worktree.git_dir is None:
                 raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
-            unchanged = captures_as(
-                worktree, patch.encode("utf-8", errors="surrogateescape")
-            )
+            unchanged = capture_changes(
+                worktree.path, worktree.base_commit, git_dir=worktree.git_dir
+            ).patch == patch
         except PatchCaptureError:
             unchanged = False
         if unchanged:
@@ -5738,7 +5741,7 @@ class RoomCoordinator:
             if value["member_id"] == member_id
         )
         rebuild_worktree(
-            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape")
+            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape"), files
         )
         self.store.record_event(
             room_id,

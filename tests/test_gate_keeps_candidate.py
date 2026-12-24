@@ -452,7 +452,9 @@ def test_rebuild_restores_the_patch_and_drops_everything_else(git_repo, tmp_path
     (worktree.path / "nested").mkdir()
     subprocess.run(["git", "init", "-q"], cwd=worktree.path / "nested", check=True)
 
-    rebuild_worktree(git_repo, worktree, patch.encode("utf-8", "surrogateescape"))
+    rebuild_worktree(
+        git_repo, worktree, patch.encode("utf-8", "surrogateescape"), ["binary.dat", "kept.txt"]
+    )
 
     assert capture_changes(worktree.path, base, git_dir=worktree.git_dir).patch == patch
     assert not (worktree.path / "debris.txt").exists()
@@ -463,7 +465,7 @@ def test_rebuild_handles_an_empty_patch(git_repo, tmp_path):
     worktree, base = _linked_worktree(git_repo, tmp_path)
     (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
 
-    rebuild_worktree(git_repo, worktree, b"")
+    rebuild_worktree(git_repo, worktree, b"", [])
 
     assert capture_changes(worktree.path, base, git_dir=worktree.git_dir).patch == ""
     assert not (worktree.path / "debris.txt").exists()
@@ -476,7 +478,7 @@ def test_rebuild_leaves_the_checkout_and_no_scratch_when_the_patch_will_not_appl
     (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
 
     with pytest.raises(WorkspaceError):
-        rebuild_worktree(git_repo, worktree, b"this is not a patch\n")
+        rebuild_worktree(git_repo, worktree, b"this is not a patch\n", ["work.txt"])
 
     assert (worktree.path / "work.txt").read_text() == "work\n"
     assert not worktree.path.with_name(f"{worktree.path.name}-rebuild").exists()
@@ -497,6 +499,6 @@ def test_rebuild_refuses_a_patch_that_does_not_reproduce_itself(git_repo, tmp_pa
     (worktree.path / "not-in-the-patch.txt").write_text("kept\n", encoding="utf-8")
 
     with pytest.raises(WorkspaceError, match="does not reproduce"):
-        rebuild_worktree(git_repo, worktree, altered)
+        rebuild_worktree(git_repo, worktree, altered, ["work.txt"])
 
     assert (worktree.path / "not-in-the-patch.txt").exists()
