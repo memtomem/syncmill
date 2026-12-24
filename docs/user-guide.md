@@ -143,6 +143,11 @@ project. On your project it:
 - if `[gate] commands` is not set, suggests verification commands found in
   `pyproject.toml`, `package.json`, `Makefile`, `Cargo.toml` or `go.mod` (it only
   reads them), lets you type one or skip, and asks before saving it to `[gate]`;
+- marks a verification command that looks unable to run here: its program is not on
+  `PATH`, or `python -m pytest` would use the Python running syncmill, which has no
+  pytest. Such a suggestion is not the default, and choosing or typing such a command
+  asks again. One already in `[gate]` only gets a warning on the screen below. No
+  command is run for this, so no warning does not mean the command will pass;
 - shows what will run — agents and timeouts, the most agent calls, the verification
   command, the repository (and any uncommitted changes it includes), the memory
   location, and a cost of "unknown" — and runs only after you confirm;
