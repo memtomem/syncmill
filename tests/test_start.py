@@ -994,9 +994,19 @@ def _only_programs(monkeypatch, *names):
 def _stub(directory, name):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
-    path.write_text("#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n")
+    # Shell built-ins only: the tests narrow PATH, where `touch` is not found
+    # and a started program would leave no trace.
+    path.write_text('#!/bin/sh\n: > "${0%/*}/ran"\n')
     path.chmod(0o755)
     return path
+
+
+def _assert_never_started(stub):
+    """No trace yet, and starting it under the same PATH does leave one."""
+    ran = stub.parent / "ran"
+    assert not ran.exists()
+    subprocess.run([str(stub)], check=True)
+    assert ran.exists()
 
 
 def test_a_suggestion_whose_program_is_missing_is_not_the_default(
@@ -1116,12 +1126,12 @@ def test_a_configured_gate_that_cannot_run_warns_and_does_not_block(
 
 
 def test_problem_looks_programs_up_on_path_without_starting_them(tmp_path, monkeypatch):
-    _stub(tmp_path / "bin", "check")
+    check = _stub(tmp_path / "bin", "check")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
 
     assert gate_command_problem("check --all") is None
     assert gate_command_problem("absent") == "absent was not found on PATH"
-    assert not (tmp_path / "bin" / "ran").exists()
+    _assert_never_started(check)
 
 
 @pytest.mark.parametrize("path", ["rel:/nowhere", "/nowhere:", ""])
@@ -1140,7 +1150,7 @@ def test_problem_reads_the_command_line(monkeypatch):
 
 def test_problem_names_syncmills_own_python_without_pytest(tmp_path, monkeypatch):
     own, other = tmp_path / "own", tmp_path / "other"
-    _stub(own / "bin", "python")
+    own_python = _stub(own / "bin", "python")
     _stub(other / "bin", "python")
     # Found on the import path but never imported: its body would raise.
     (tmp_path / "mods" / "pytest").mkdir(parents=True)
@@ -1175,7 +1185,7 @@ def test_problem_names_syncmills_own_python_without_pytest(tmp_path, monkeypatch
 
     monkeypatch.setattr(start_module.importlib.util, "find_spec", no_spec)
     assert gate_command_problem(command) is None
-    assert not (own / "bin" / "ran").exists()
+    _assert_never_started(own_python)
 
 
 @pytest.mark.parametrize(
