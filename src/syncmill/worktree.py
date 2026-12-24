@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -269,10 +270,22 @@ def pinned_git_env(
     return env
 
 
+def _plain_diff_argv(*args: str) -> list[str]:
+    """How patches were captured before #334: as the user's Git settings say."""
+    return ["git", "diff", *(arg for arg in args if arg != "-U3")]
+
+
 def capture_changes(
-    workdir: Path, base_commit: str | None = None, *, git_dir: Path | None
+    workdir: Path,
+    base_commit: str | None = None,
+    *,
+    git_dir: Path | None,
+    diff_argv: Callable[..., list[str]] = git_diff_argv,
 ) -> CapturedChanges:
-    """Capture a binary patch with a private index; never alter the live index."""
+    """Capture a binary patch with a private index; never alter the live index.
+
+    ``diff_argv`` is for :func:`captures_as` alone; every stored patch uses the
+    default."""
     require_supported_platform()
     base = base_commit or "HEAD"
     try:
@@ -280,7 +293,6 @@ def capture_changes(
             env = pinned_git_env(
                 workdir, git_dir, {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             )
-
 
             def run(*argv: str) -> bytes:
                 proc = _run_git(
@@ -297,8 +309,8 @@ def capture_changes(
 
             run("git", "read-tree", base)
             run("git", "add", "-A")
-            names = run(*git_diff_argv("--cached", "--name-only", "-z", base))
-            patch = run(*git_diff_argv("-U3", "--cached", "--binary", base)).decode(
+            names = run(*diff_argv("--cached", "--name-only", "-z", base))
+            patch = run(*diff_argv("-U3", "--cached", "--binary", base)).decode(
                 "utf-8", errors="surrogateescape"
             )
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))
@@ -311,39 +323,20 @@ def capture_changes(
         raise PatchCaptureError(f"patch capture failed: {exc}") from exc
 
 
-def holds_patch(worktree: Worktree, patch: bytes) -> bool:
-    """Whether the worktree holds what ``patch`` makes of its base commit.
+def captures_as(worktree: Worktree, patch: bytes) -> bool:
+    """Whether capturing the worktree now gives exactly ``patch``.
 
-    Compares trees, not patch text: the same change has other bytes in a patch
-    stored under other diff settings, by an older version for one (#334). False
-    also when Git fails, or when the patch holds a nested repository's commit
-    without its files. Uses private indexes; the worktree is not changed.
+    A patch stored before #334 has the shape the user's ``diff.*`` settings gave
+    it, so a mismatch is tried again as those versions captured. Bytes on purpose:
+    such a patch can apply cleanly and still lack or alter files, and then the
+    worktree holds the only good copy.
     """
-    trees = []
-    with tempfile.TemporaryDirectory(prefix="syncmill-holds-") as directory:
-        for name, fill, data in (
-            ("live", ["git", "add", "-A"], None),
-            ("patched", git_apply_argv("--cached") if patch else None, patch),
-        ):
-            env = pinned_git_env(
-                worktree.path, worktree.git_dir,
-                {"GIT_INDEX_FILE": str(Path(directory) / name)},
-            )
-            for argv, stdin in (
-                (["git", "read-tree", worktree.base_commit or "HEAD"], None),
-                (fill, data),
-                (["git", "write-tree"], None),
-            ):
-                if argv is None:  # an empty patch: the base tree itself
-                    continue
-                proc = _run_git(
-                    argv, cwd=str(worktree.path), env=env, input=stdin,
-                    capture_output=True, timeout=120.0,
-                )
-                if proc.returncode != 0:
-                    return False
-            trees.append(proc.stdout)
-    return trees[0] == trees[1]
+    return any(
+        capture_changes(
+            worktree.path, worktree.base_commit, git_dir=worktree.git_dir, diff_argv=argv
+        ).patch.encode("utf-8", errors="surrogateescape") == patch
+        for argv in (git_diff_argv, _plain_diff_argv)
+    )
 
 
 #: The version new root records are stamped with (#262). A record keeps the
@@ -775,7 +768,7 @@ def _checkout_from_patch(
 
 def _checkout_verified(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
     _checkout_from_patch(control_repo, worktree, patch)
-    if not holds_patch(worktree, patch):
+    if not captures_as(worktree, patch):
         raise WorkspaceError(f"worktree {worktree.path} does not reproduce its patch")
 
 

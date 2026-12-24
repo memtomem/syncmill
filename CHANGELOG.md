@@ -164,8 +164,7 @@ All notable changes to SyncMill are documented here.
   created out of the patch; it now appears there as it does by default, as a
   commit id without its files. Patches are now captured the same way whatever these settings say,
   and a `judge` selection reads the same diff. With Git's defaults the patch
-  is unchanged. An unusable patch stored before this fix is not repaired; a
-  room candidate stored under other settings can still be repaired from.
+  is unchanged. Patches stored before this fix are not repaired.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.

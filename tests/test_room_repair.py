@@ -33,7 +33,7 @@ from syncmill.rooms import (
     round_expected_members,
     round_provenance_status,
 )
-from syncmill.worktree import capture_changes, trusted_admin_dir
+from syncmill.worktree import _plain_diff_argv, capture_changes, trusted_admin_dir
 
 from test_rooms import WritingAgent
 
@@ -301,30 +301,80 @@ def test_a_tree_that_matches_its_parent_is_kept_with_its_ignored_files(make):
     assert room.events("workspace.rebuilt") == []
 
 
-@pytest.mark.parametrize("leftover", [False, True], ids=["same-tree", "changed-tree"])
-def test_a_patch_stored_under_other_diff_settings_can_be_repaired(
-    make, monkeypatch, leftover
-):
-    """A release before #334 stored the patch as the user's ``diff.*`` shaped it."""
+def _older_release_round(room, monkeypatch, isolated_home, settings: str) -> dict:
+    """A round whose patch was captured as releases before #334 did, with the
+    user's Git settings, which stay in place for the repair."""
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    (isolated_home / ".gitconfig").write_text(settings, encoding="utf-8")
 
-    def old_argv(*args):
-        return ["git", "diff", "--src-prefix=x/", "--dst-prefix=y/", "-U9",
-                *(arg for arg in args if arg != "-U3")]
+    def capture_plain(workdir, base=None, *, git_dir):
+        return capture_changes(workdir, base, git_dir=git_dir, diff_argv=_plain_diff_argv)
 
-    room = make(Member("claude"))
     with monkeypatch.context() as patched:
-        patched.setattr("syncmill.worktree.git_diff_argv", old_argv)
+        patched.setattr("syncmill.rooms.capture_changes", capture_plain)
         room.round()
-    parent = room.candidate("claude")
-    if leftover:
-        (room.worktree("claude") / "leftover.txt").write_text("x\n", encoding="utf-8")
+    return room.candidate("claude")
 
-    _, state = room.repair(parent["id"])
 
-    assert state["state"] != "recovery_required"
-    assert room.candidate("claude")["round_number"] == 2
+OLDER = {
+    "one-level prefix": "[diff]\nsrcPrefix = x/\ndstPrefix = y/\n",
+    "two-level prefix": "[diff]\nsrcPrefix = x/y/\ndstPrefix = z/w/\n",
+    "noprefix": "[diff]\nnoprefix = true\n",
+    "textconv": '[diff "up"]\ntextconv = tr a-z A-Z <\n',
+}
+
+
+def _write_attributes(number, workdir):
+    if number == 1:
+        (workdir / ".gitattributes").write_text("*.txt diff=up\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("settings", OLDER)
+def test_an_unchanged_tree_is_kept_whatever_shape_its_older_patch_has(
+    make, monkeypatch, isolated_home, settings
+):
+    room = make(Member("claude", on_call=_write_attributes))
+    parent = _older_release_round(room, monkeypatch, isolated_home, OLDER[settings])
+    fresh = room.live_patch("claude")
+    assert fresh != room.store.candidates.load(
+        parent["artifact_path"]
+    )["patch"].decode()
+
+    room.repair(parent["id"])
+
+    assert room.events("workspace.rebuilt") == []
+    assert (room.worktree("claude") / "claude.txt").read_text() == "call 2\n"
+
+
+def test_a_changed_tree_is_rebuilt_from_an_older_patch(make, monkeypatch, isolated_home):
+    room = make(Member("claude"))
+    parent = _older_release_round(
+        room, monkeypatch, isolated_home, OLDER["one-level prefix"]
+    )
+    (room.worktree("claude") / "leftover.txt").write_text("x\n", encoding="utf-8")
+
+    room.repair(parent["id"])
+
     assert not (room.worktree("claude") / "leftover.txt").exists()
-    assert len(room.events("workspace.rebuilt")) == int(leftover)
+    assert len(room.events("workspace.rebuilt")) == 1
+
+
+@pytest.mark.parametrize("settings", ["two-level prefix", "textconv"])
+def test_an_older_patch_that_alters_files_never_replaces_the_tree(
+    make, monkeypatch, isolated_home, settings
+):
+    """It applies cleanly but not to the same files; the tree is the only copy."""
+    room = make(Member("claude", on_call=_write_attributes))
+    parent = _older_release_round(room, monkeypatch, isolated_home, OLDER[settings])
+    tree = room.worktree("claude")
+    (tree / "leftover.txt").write_text("x\n", encoding="utf-8")
+
+    with pytest.raises(Exception, match="does not reproduce its patch"):
+        room.repair(parent["id"])
+
+    assert (tree / "claude.txt").read_text() == "call 1\n"
+    assert (tree / "leftover.txt").exists()
 
 
 def test_a_failed_attempts_changes_are_gone_when_the_repair_is_retried(make):
