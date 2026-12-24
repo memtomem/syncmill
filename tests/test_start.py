@@ -23,7 +23,8 @@ from syncmill.start import StartPlan, discover_gate_commands, render_start_plan
 from syncmill.teamfile import (
     TeamFileError,
     claude_permission_mode_in_file,
-    set_claude_permission_mode,
+    load_config_at,
+    set_claude_accept_edits,
     set_gate_commands,
     toml_path,
 )
@@ -458,10 +459,10 @@ def test_every_edit_tool_is_a_cue_for_the_offer(monkeypatch, project, calls, den
 def test_a_refused_save_is_a_clean_error(monkeypatch, project, calls):
     _denied(monkeypatch, {"Write": 1})
 
-    def refuse(path, mode):
+    def refuse(path):
         raise TeamFileError("cannot write the config")
 
-    monkeypatch.setattr(cli_module, "set_claude_permission_mode", refuse)
+    monkeypatch.setattr(cli_module, "set_claude_accept_edits", refuse)
     result = _start(
         monkeypatch, ["--task", "t", "-a", "claude"], ready=_ready("claude"),
         interactive=True, input="2\ny\ny\n",
@@ -493,36 +494,38 @@ def test_the_permission_line_is_only_for_a_plan_that_runs_claude():
 # ── saving the setting ───────────────────────────────────────────────────
 
 
-def test_set_claude_permission_mode_keeps_comments_and_other_settings(tmp_path):
+def test_set_claude_accept_edits_keeps_comments_and_other_settings(tmp_path):
     path = tmp_path / "syncmill.toml"
     path.write_text("# my config\n[claude]\n# keep me\nmax_turns = 12\n")
 
-    set_claude_permission_mode(path, "acceptEdits")
+    set_claude_accept_edits(path)
 
     text = path.read_text()
     assert "# my config" in text and "# keep me" in text and "max_turns = 12" in text
     assert 'permission_mode = "acceptEdits"' in text
     fresh = tmp_path / "new.toml"
-    set_claude_permission_mode(fresh, "acceptEdits")
+    set_claude_accept_edits(fresh)
     assert fresh.read_text().strip() == '[claude]\npermission_mode = "acceptEdits"'
+    # What it writes is a value the config accepts.
+    assert load_config_at(path).claude.permission_mode == "acceptEdits"
 
 
-def test_set_claude_permission_mode_never_replaces_another_value(tmp_path):
+def test_set_claude_accept_edits_never_replaces_another_value(tmp_path):
     path = tmp_path / "syncmill.toml"
     path.write_text('[claude]\npermission_mode = "somethingElse"\n')
     before = path.read_text()
 
     with pytest.raises(TeamFileError, match="already sets"):
-        set_claude_permission_mode(path, "acceptEdits")
+        set_claude_accept_edits(path)
     assert path.read_text() == before
 
     same = tmp_path / "same.toml"
     same.write_text('[claude]\npermission_mode = "acceptEdits"\n')
-    set_claude_permission_mode(same, "acceptEdits")  # the same value: nothing to refuse
+    set_claude_accept_edits(same)  # the same value: nothing to refuse
     assert claude_permission_mode_in_file(same) == "acceptEdits"
 
 
-def test_set_claude_permission_mode_never_replaces_a_symlinked_config(tmp_path):
+def test_set_claude_accept_edits_never_replaces_a_symlinked_config(tmp_path):
     # The write replaces the path itself: a link to a shared config would
     # become a private copy of it.
     shared = tmp_path / "shared.toml"
@@ -531,7 +534,7 @@ def test_set_claude_permission_mode_never_replaces_a_symlinked_config(tmp_path):
     link.symlink_to(shared)
 
     with pytest.raises(TeamFileError, match="is a symbolic link"):
-        set_claude_permission_mode(link, "acceptEdits")
+        set_claude_accept_edits(link)
 
     assert link.is_symlink() and link.resolve() == shared.resolve()
     assert shared.read_text() == "# shared by several checkouts\n[claude]\nmax_turns = 12\n"
@@ -560,7 +563,7 @@ def test_the_files_own_permission_mode_is_read_without_the_environment(
 def test_init_force_keeps_a_saved_permission_mode(git_repo):
     from syncmill.project import initialize_project
 
-    set_claude_permission_mode(git_repo / "syncmill.toml", "acceptEdits")
+    set_claude_accept_edits(git_repo / "syncmill.toml")
 
     initialize_project(git_repo, force=True)
 

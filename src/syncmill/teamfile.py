@@ -201,8 +201,10 @@ def claude_permission_mode_in_file(path: Path) -> object:
     return section.get("permission_mode")
 
 
-def set_claude_permission_mode(path: Path, mode: str) -> None:
-    """Upsert ``[claude] permission_mode`` — what `start` saves after a yes.
+def set_claude_accept_edits(path: Path) -> None:
+    """Upsert ``[claude] permission_mode = "acceptEdits"`` — what `start` saves
+    after a yes. The value is fixed: it is the only one the config accepts, and
+    any other would leave a file no command can load.
 
     Refuses when the file already holds another value. The yes was given for
     the file as `start` read it, and that file may have changed since; the
@@ -218,12 +220,12 @@ def set_claude_permission_mode(path: Path, mode: str) -> None:
                 "file it points to"
             )
         existing = claude_permission_mode_in_file(path)
-        if existing is not None and existing != mode:
+        if existing is not None and existing != "acceptEdits":
             raise TeamFileError(
                 f"{path} already sets [claude] permission_mode to {existing!r}; "
                 "it was left as it is"
             )
-        _set_table_key(path, "claude", "permission_mode", mode)
+        _set_table_key(path, "claude", "permission_mode", "acceptEdits")
 
 
 def toml_path() -> Path:

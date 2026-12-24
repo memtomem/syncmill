@@ -182,7 +182,7 @@ from syncmill.teamfile import (
     parse_capability_specs,
     render_team,
     save_team,
-    set_claude_permission_mode,
+    set_claude_accept_edits,
     set_default_team,
     set_gate_commands,
     set_rooms_enabled,
@@ -994,7 +994,7 @@ def _offer_claude_edits(
         echo("Not saved.")
         return
     try:
-        set_claude_permission_mode(path, "acceptEdits")
+        set_claude_accept_edits(path)
     except TeamFileError as exc:
         raise click.ClickException(str(exc)) from exc
     echo(f'Saved [claude] permission_mode = "acceptEdits" in {_shown(path)}')
