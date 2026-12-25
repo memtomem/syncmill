@@ -16,7 +16,7 @@ import time
 import types
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import uuid4
 
@@ -1284,7 +1284,8 @@ def _start_compare(
             config, coordinator, room_id, None, list(skip_lesson), no_lessons
         )
         echo(f"[syncmill] room: {_shown(room_id)} — running {' and '.join(agents)}")
-        coordinator.run_round(room_id, None, lessons=lessons)
+        with _kept_checkouts_reported(coordinator, room_id):
+            coordinator.run_round(room_id, None, lessons=lessons)
         comparison = build_room_comparison(
             coordinator.store, room_id,
             source_check=live_source_check(coordinator.repo_root),
@@ -3172,6 +3173,38 @@ def room_list(repo: Path) -> None:
         coordinator.close()
 
 
+@contextlib.contextmanager
+def _kept_checkouts_reported(coordinator: RoomCoordinator, room_id: str) -> Iterator[None]:
+    """Say where a round copied the checkouts it set out to rebuild, whether the
+    round, or the rebuild itself, ended well or not. A detached round has
+    `room show` for this."""
+
+    def kept() -> list[str]:
+        try:
+            return coordinator.store.kept_checkouts(room_id)
+        except Exception:  # a hint must not replace the round's own outcome
+            return []
+
+    before = set(kept())
+    try:
+        yield
+    finally:
+        new = [path for path in kept() if path not in before]
+        for path in new:
+            echo(
+                f"[syncmill] A member's checkout was copied before it was rebuilt from "
+                f"its patch. The copy is in {_shown(path)}",
+                err=True,
+            )
+        if new:
+            echo(
+                "[syncmill] They stay until the room's workspaces are cleaned up: a "
+                "`fresh` or `branch-from` round, `room apply`, `room close` or "
+                "`room prune`.",
+                err=True,
+            )
+
+
 @room_group.command("show")
 @click.argument("room_id")
 @click.option(
@@ -3183,6 +3216,7 @@ def room_show(room_id: str, repo: Path) -> None:
         room = coordinator.store.get_room(room_id)
         room["candidates"] = coordinator.store.list_candidates(room_id)
         room["events"] = coordinator.store.events(room_id)
+        room["kept_checkouts"] = coordinator.store.kept_checkouts(room_id)
         echo(terminal_json(room))
     except RoomError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -3367,15 +3401,16 @@ def room_round(
                 outcome = waiter.wait(CLI_READY_TIMEOUT_SECONDS)
             _report_room_worker(started, outcome, CLI_READY_TIMEOUT_SECONDS)
             return
-        room = coordinator.run_round(
-            room_id,
-            prompt,
-            lineage=lineage,
-            base_candidate_id=base_candidate,
-            fresh_session=fresh_session,
-            fork=fork,
-            lessons=lessons,
-        )
+        with _kept_checkouts_reported(coordinator, room_id):
+            room = coordinator.run_round(
+                room_id,
+                prompt,
+                lineage=lineage,
+                base_candidate_id=base_candidate,
+                fresh_session=fresh_session,
+                fork=fork,
+                lessons=lessons,
+            )
         echo(f"Room {_shown(room_id)}: {_shown(room['state'])}")
         for candidate in coordinator.store.list_candidates(room_id):
             # Manifest-only read, degraded per candidate: usage is best-effort
@@ -3505,7 +3540,10 @@ def room_repair(
                 "the session, the settings or these options changed.",
                 "Run it with --preview again.",
             )
-        room = coordinator.run_round(room_id, plan.prompt, lessons=lessons, target=plan)
+        with _kept_checkouts_reported(coordinator, room_id):
+            room = coordinator.run_round(
+                room_id, plan.prompt, lessons=lessons, target=plan
+            )
         echo(f"Room {_shown(room_id)}: {_shown(room['state'])}")
         number = int(room["round_count"])
         for row in coordinator.store.list_candidates(room_id):
@@ -3551,8 +3589,10 @@ def _print_repair_plan(plan: RepairPlan) -> None:
     else:
         echo("Feedback:     none; the prompt alone says what to change")
     echo(f"Prompt:       {len(plan.agent_task.encode('utf-8', 'surrogateescape'))} bytes")
-    echo("Starts from:  this candidate's patch. The checkout is rebuilt only if it differs,")
-    echo("              which loses its ignored files, such as installed dependencies.")
+    echo("Starts from:  this candidate's patch. The checkout is rebuilt only if it differs.")
+    echo("              Its files are copied first, which takes time and disk for a large")
+    echo("              checkout; ignored files, such as installed dependencies, are then")
+    echo("              in the copy and no longer in the checkout the agent works in.")
     echo(f"Token:        {plan.token}")
     echo("To run it, repeat this command with --confirm TOKEN in place of --preview.")
 

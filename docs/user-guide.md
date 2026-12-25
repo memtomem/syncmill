@@ -438,9 +438,12 @@ validated there; it still does not apply the diff to your original checkout.
 A gate validates and does not contribute. Anything it writes, such as a test report or a
 reformatted file, stays out of the candidate's patch, so use check modes
 (`ruff format --check`, not `ruff format`). In a Room, a gate that changes the worktree
-causes that member's checkout to be rebuilt from its patch, which also removes ignored
-files there, such as installed dependencies. To avoid this, have the gate write its output
-to an ignored path.
+causes that member's checkout to be rebuilt from its patch. Ignored files, such as
+installed dependencies, are then no longer in the checkout. Nothing is deleted: the old
+files are copied first, which takes time and disk for a large checkout, and the command
+prints where (`room show` lists the copies as `kept_checkouts`). They stay until the room's
+workspaces are cleaned up by a `fresh` or `branch-from` round, `room apply`, `room close`
+or `room prune`. To avoid the rebuild, have the gate write its output to an ignored path.
 
 ### Real-agent troubleshooting checklist
 
@@ -1220,8 +1223,11 @@ their candidates stay as they were, and your source is not touched.
 - A failed repair leaves the original candidate repairable. A provider that cannot resume
   its conversation fails instead of quietly starting a new one: preview again with `--cold`.
 - The checkout usually stays as it was. If a failed attempt changed it, it is rebuilt from
-  the candidate's patch first, and that loses its ignored files, such as installed
-  dependencies. A gate that relies on them can fail until the agent reinstalls them.
+  the candidate's patch first. Its old files are copied before that and the command prints
+  where; ignored files, such as installed dependencies, are then in the copy and not in
+  the checkout, so a gate that relies on them can fail until the agent reinstalls them.
+- A worktree that cannot be read as a patch, for example one holding a Git repository
+  without a commit, is not rebuilt: the repair is refused and names the worktree.
 - `--detach` and the TUI do not offer repair yet.
 
 Instead of one prompt, you can write review feedback on the candidate first: change
