@@ -72,7 +72,7 @@ def test_patch_command_failure_is_never_empty_patch(git_repo, monkeypatch, comma
     original = W._run_git
 
     def failing(argv, **kwargs):
-        if argv[1] == command:
+        if command in argv:  # `git -c key=value diff` too
             return subprocess.CompletedProcess(argv, 124, b'', b'capture timeout')
         return original(argv, **kwargs)
 

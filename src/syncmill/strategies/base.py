@@ -56,6 +56,7 @@ from syncmill.worktree import (
     WorktreePool,
     _run_git,
     capture_changes,
+    git_diff_argv,
     pinned_git_env,
 )
 
@@ -462,7 +463,7 @@ def _git_diff_excerpt(
         # the peak-memory problem this helper exists to remove.
         stat_budget = max(1, max_bytes // 4)
         stat_head = _git_stdout_head(
-            ["git", "diff", "--cached", "--no-color", "--stat", base],
+            git_diff_argv("--cached", "--stat", base),
             workdir,
             stat_budget,
             git_dir=git_dir,
@@ -475,7 +476,7 @@ def _git_diff_excerpt(
             stat_text += _EXCERPT_TRUNCATION_MARKER + "\n"
         diff_budget = max(1, max_bytes - len(stat_bytes))
         head = _git_stdout_head(
-            ["git", "diff", "--cached", "--no-color", base], workdir, diff_budget,
+            git_diff_argv("-U3", "--cached", base), workdir, diff_budget,
             git_dir=git_dir,
         )
         if head is None:

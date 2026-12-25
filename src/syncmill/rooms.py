@@ -5077,7 +5077,7 @@ class RoomCoordinator:
         provider_id = member["provider_id"]
         if provider_id not in {agent.agent_id for agent in self.agents}:
             raise RoomError(f"room provider is no longer enabled: {provider_id}")
-        self.store.verify_candidate_artifact(candidate_id)
+        self._verified_files(candidate_id)
         artifact = self.store.load_candidate(candidate_id)
         if patch_has_gitlink(artifact["patch"] or b""):
             raise RoomError(
@@ -5279,6 +5279,7 @@ class RoomCoordinator:
         )
         seed_sessions = {} if cold_sessions else self.store.member_sessions(room_id)
         parent_patch: str | None = None
+        parent_files: list[str] = []
         if target is not None:
             # Peers' stored sessions are not this round's: only the target runs.
             seed_sessions = {
@@ -5292,6 +5293,7 @@ class RoomCoordinator:
             parent_patch = (artifact["patch"] or b"").decode(
                 "utf-8", errors="surrogateescape"
             )
+            _, parent_files = self._verified_files(target.candidate_id)
         # One private copy of the gate settings: it is what the round records
         # AND what build_gate receives after the fan-out, so the two cannot
         # diverge.
@@ -5329,6 +5331,8 @@ class RoomCoordinator:
                 )
                 for value, control_repo, worktree_path in validated
             }
+            if target is not None:
+                self._refuse_unrecorded_repository(retained_worktrees[target.member_id])
             source_fingerprint = room["source_fingerprint"]
             snapshot_commit = room["snapshot_commit"]
             tree = (
@@ -5476,6 +5480,7 @@ class RoomCoordinator:
                     target.member_id,
                     worktrees[0],
                     parent_patch,
+                    parent_files,
                     existing,
                     reason="the worktree differed from the repair's parent",
                 )
@@ -5664,7 +5669,7 @@ class RoomCoordinator:
                 saved.append(manifest)
                 if report is not None:
                     self._keep_candidate_tree(
-                        room_id, member["member_id"], worktree, patch or "", existing
+                        room_id, member["member_id"], worktree, patch or "", files, existing
                     )
             self.store.publish_checkpoint(room_id, round_row["id"], saved)
             self.store.finish_round(room_id, round_row["id"])
@@ -5703,12 +5708,35 @@ class RoomCoordinator:
             if pool is not None:
                 pool.cleanup_all()
 
+    @staticmethod
+    def _refuse_unrecorded_repository(worktree: Worktree) -> None:
+        """Refuse a repair whose rebuild would delete a Git repository.
+
+        A parent holding one is refused when the repair is planned, so one found
+        here is not in the parent's patch: a failed attempt left it, or a release
+        before #334 captured the parent under ``diff.ignoreSubmodules`` and did not
+        record it. Runs before the round is claimed, so the room stays usable.
+        """
+        try:
+            changes = capture_changes(
+                worktree.path, worktree.base_commit, git_dir=worktree.git_dir
+            )
+        except PatchCaptureError:
+            return  # compared again under the lease, where a failure is recorded
+        if patch_has_gitlink(changes.patch.encode("utf-8", errors="surrogateescape")):
+            raise RoomError(
+                "the member's worktree holds a Git repository that the candidate does "
+                f"not record, and a repair would delete it; move it out of {worktree.path}, "
+                "then repair again"
+            )
+
     def _keep_candidate_tree(
         self,
         room_id: str,
         member_id: str,
         worktree: Worktree,
         patch: str,
+        files: list[str],
         workspaces: list[dict[str, Any]],
         *,
         reason: str = "the gate changed the worktree",
@@ -5737,7 +5765,7 @@ class RoomCoordinator:
             if value["member_id"] == member_id
         )
         rebuild_worktree(
-            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape")
+            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape"), files
         )
         self.store.record_event(
             room_id,

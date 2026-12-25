@@ -205,7 +205,7 @@ def test_rebuilt_checkout_holds_the_patch_bytes(git_repo, tmp_path, isolated_hom
     patch = capture_changes(path, base, git_dir=worktree.git_dir).patch
     _set_user_apply_whitespace(isolated_home, mode)
 
-    rebuild_worktree(git_repo, worktree, patch.encode("utf-8", "surrogateescape"))
+    rebuild_worktree(git_repo, worktree, patch.encode("utf-8", "surrogateescape"), ["ws.txt"])
 
     assert (worktree.path / "ws.txt").read_bytes() == WS_CONTENT.encode()
 

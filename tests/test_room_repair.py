@@ -33,7 +33,7 @@ from syncmill.rooms import (
     round_expected_members,
     round_provenance_status,
 )
-from syncmill.worktree import capture_changes, trusted_admin_dir
+from syncmill.worktree import WorkspaceError, capture_changes, trusted_admin_dir
 
 from test_rooms import WritingAgent
 
@@ -301,6 +301,62 @@ def test_a_tree_that_matches_its_parent_is_kept_with_its_ignored_files(make):
     assert room.events("workspace.rebuilt") == []
 
 
+def test_a_diff_setting_changed_before_a_repair_does_not_freeze_the_room(
+    make, monkeypatch, isolated_home
+):
+    def rename(number, workdir):
+        if number == 1:
+            (workdir / "README.md").rename(workdir / "GUIDE.md")
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    room = make(Member("claude", on_call=rename))
+    room.round()
+    (isolated_home / ".gitconfig").write_text("[diff]\nrenames = false\n")
+
+    room.repair(room.candidate("claude")["id"])
+
+    assert room.store.get_room(room.room_id)["state"] == "awaiting_decision"
+    assert room.events("workspace.rebuilt") == []
+
+
+OLDER = {
+    "two-level prefix": "[diff]\nsrcPrefix = x/y/\ndstPrefix = z/w/\n",
+    "textconv": '[diff "up"]\ntextconv = tr a-z A-Z <\n',
+    "silent driver": '[diff "up"]\ncommand = true\n',
+}
+
+
+@pytest.mark.parametrize("settings", OLDER)
+def test_an_older_patch_that_alters_files_never_replaces_the_tree(
+    make, monkeypatch, isolated_home, settings
+):
+    """Releases before #334 let the user's Git settings shape a stored patch. Each
+    one here applies cleanly but gives other files, so the tree is the only copy."""
+
+    def older_argv(*args):
+        return ["git", "diff", *(arg for arg in args if arg != "-U3")]
+
+    def write_more(number, workdir):
+        (workdir / ".gitattributes").write_text("*.txt diff=up\n", encoding="utf-8")
+        (workdir / "plain.md").write_text("plain\n", encoding="utf-8")
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    room = make(Member("claude", on_call=write_more))
+    (isolated_home / ".gitconfig").write_text(OLDER[settings], encoding="utf-8")
+    with monkeypatch.context() as patched:
+        patched.setattr("syncmill.worktree.git_diff_argv", older_argv)
+        room.round()
+    parent = room.candidate("claude")
+    assert "claude.txt" in room.store.candidates.load(parent["artifact_path"])["files_changed"]
+
+    with pytest.raises(WorkspaceError, match="does not reproduce its patch"):
+        room.repair(parent["id"])
+
+    assert (room.worktree("claude") / "claude.txt").read_text() == "call 1\n"
+
+
 def test_a_failed_attempts_changes_are_gone_when_the_repair_is_retried(make):
     seen = {}
     room_box = {}
@@ -401,17 +457,64 @@ def test_a_gitlink_is_read_from_the_patch_headers(line, expected):
     assert patch_has_gitlink(b"diff --git a/x b/x\n" + line + b"\n") is expected
 
 
-def test_a_candidate_holding_an_embedded_repository_is_refused(make):
-    def embed(number, workdir):
-        inner = workdir / "vendored"
-        inner.mkdir()
-        for args in (
-            ["init", "-q"],
-            ["-c", "user.email=t@t.test", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "x"],
-        ):
-            subprocess.run(["git", *args], cwd=inner, check=True, capture_output=True)
+def _embed(number, workdir):
+    inner = workdir / "vendored"
+    inner.mkdir()
+    (inner / "x").write_text("the only copy\n", encoding="utf-8")
+    for args in (
+        ["init", "-q"],
+        ["add", "-A"],
+        ["-c", "user.email=t@t.test", "-c", "user.name=T", "commit", "-q", "-m", "x"],
+    ):
+        subprocess.run(["git", *args], cwd=inner, check=True, capture_output=True)
 
-    room = make(Member("claude", on_call=embed))
+
+def test_a_repository_the_parent_does_not_record_is_never_deleted(
+    make, monkeypatch, isolated_home, tmp_path
+):
+    """A release before #334 left it out under ``diff.ignoreSubmodules``."""
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    (isolated_home / ".gitconfig").write_text("[diff]\nignoreSubmodules = all\n")
+    room = make(Member("claude", on_call=lambda n, w: _embed(n, w) if n == 1 else None))
+    with monkeypatch.context() as patched:
+        patched.setattr("syncmill.worktree.git_diff_argv", lambda *a: ["git", "diff", *a])
+        room.round()
+    parent = room.candidate("claude")
+    manifest = room.store.candidates.load(parent["artifact_path"])
+    assert manifest["files_changed"] == ["claude.txt"]
+    nested = room.worktree("claude") / "vendored"
+
+    with pytest.raises(RoomError, match="holds a Git repository"):
+        room.repair(parent["id"])
+
+    assert (nested / "x").read_text() == "the only copy\n"
+    assert room.store.get_room(room.room_id)["state"] == "awaiting_decision"
+    nested.rename(tmp_path / "moved")
+    room.repair(parent["id"])
+    assert room.candidate("claude")["round_number"] == 2
+
+
+@pytest.mark.parametrize("files", [None, "claude.txt", ["claude.txt", 1]])
+def test_a_malformed_file_list_is_refused_before_a_round_exists(make, files):
+    room = make(Member("claude"))
+    room.round()
+    parent = room.candidate("claude")
+    plan = room.coordinator.build_repair_plan(parent["id"], "fix it")
+    path = Path(parent["artifact_path"]) / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**manifest, "files_changed": files}), encoding="utf-8")
+
+    with pytest.raises(RoomError, match="changed-file list is malformed"):
+        room.coordinator.build_repair_plan(parent["id"], "fix it")
+    with pytest.raises(RoomError, match="changed-file list is malformed"):
+        room.coordinator.run_round(room.room_id, plan.prompt, target=plan)
+    assert len(room.rounds()) == 1
+    assert room.store.get_room(room.room_id)["state"] == "awaiting_decision"
+
+
+def test_a_candidate_holding_an_embedded_repository_is_refused(make):
+    room = make(Member("claude", on_call=_embed))
     room.round()
     parent = room.candidate("claude")
     assert patch_has_gitlink(room.store.load_candidate(parent["id"])["patch"])

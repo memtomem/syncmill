@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +146,35 @@ def git_apply_argv(*flags: str) -> list[str]:
     return ["git", "apply", *flags, "--binary", "--whitespace=nowarn", "-"]
 
 
+def git_diff_argv(*args: str) -> list[str]:
+    """Argv for a diff that is stored or judged, whatever the user's Git shows.
+
+    ``git diff`` follows settings made for reading: an external diff program, a
+    text conversion or colors leave a patch that cannot be applied, and
+    ``diff.ignoreSubmodules`` hides a nested repository. Each option here undoes
+    one such setting, and with Git's defaults the output is the same bytes as
+    without them. A caller that reads hunks also passes ``-U3``: it cannot
+    be here because it turns ``--stat`` into a full diff. ``GIT_DIFF_OPTS`` beats
+    ``-U``; :func:`pinned_git_env` drops it.
+
+    Settings that only reshape a usable patch (renames, abbreviated ids, quoted
+    paths) are fixed too: a room compares a stored patch with a new capture byte
+    for byte, and the user may change a setting in between. Git has no option for
+    a diff driver's ``xfuncname`` and ``binary``, so those still apply.
+
+    Not for :func:`repository_fingerprint`, whose output is a persisted contract.
+    """
+    return [
+        "git", "-c", "diff.suppressBlankEmpty=false", "-c", "core.quotePath=true",
+        "-c", "core.abbrev=auto",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--ignore-submodules=none", "--submodule=short",
+        "--src-prefix=a/", "--dst-prefix=b/", "-O/dev/null",
+        "-M", "-l1000", "--diff-algorithm=default", "--indent-heuristic",
+        "--inter-hunk-context=0", *args,
+    ]
+
+
 @dataclass
 class Worktree:
     path: Path
@@ -238,8 +268,11 @@ def pinned_git_env(
     ``GIT_WORK_TREE`` are set after the ambient routing variables are stripped,
     so Git never reads the worktree's own ``.git`` file. ``None`` keeps ordinary
     discovery: only the legacy in-repo worktrees, which have no control side.
+
+    ``GIT_DIFF_OPTS`` is dropped: it overrides a diff's own ``-U`` option.
     """
     env = isolated_git_env(overrides)
+    env.pop("GIT_DIFF_OPTS", None)
     if git_dir is not None:
         env["GIT_DIR"] = str(git_dir)
         env["GIT_WORK_TREE"] = str(workdir)
@@ -258,23 +291,23 @@ def capture_changes(
                 workdir, git_dir, {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             )
 
-            def run(*args: str) -> bytes:
+            def run(*argv: str) -> bytes:
                 proc = _run_git(
-                    ["git", *args], cwd=str(workdir), env=env,
+                    list(argv), cwd=str(workdir), env=env,
                     capture_output=True, timeout=120.0,
                 )
                 if proc.returncode != 0:
                     raise command_error(
                         PatchCaptureError,
-                        f"patch capture failed: git {' '.join(args)}",
+                        f"patch capture failed: {' '.join(argv)}",
                         proc.stderr.decode(errors="replace"),
                     )
                 return proc.stdout
 
-            run("read-tree", base)
-            run("add", "-A")
-            names = run("diff", "--cached", "--name-only", "-z", base)
-            patch = run("diff", "--cached", "--binary", base).decode(
+            run("git", "read-tree", base)
+            run("git", "add", "-A")
+            names = run(*git_diff_argv("--cached", "--name-only", "-z", base))
+            patch = run(*git_diff_argv("-U3", "--cached", "--binary", base)).decode(
                 "utf-8", errors="surrogateescape"
             )
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))
@@ -714,16 +747,23 @@ def _checkout_from_patch(
     return worktree
 
 
-def _checkout_verified(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
+def _checkout_verified(
+    control_repo: Path, worktree: Worktree, patch: bytes, files: Sequence[str]
+) -> None:
     _checkout_from_patch(control_repo, worktree, patch)
     rebuilt = capture_changes(
         worktree.path, worktree.base_commit, git_dir=worktree.git_dir
-    ).patch
-    if rebuilt.encode("utf-8", errors="surrogateescape") != patch:
+    )
+    if (
+        rebuilt.patch.encode("utf-8", errors="surrogateescape") != patch
+        or list(rebuilt.files) != sorted(files)
+    ):
         raise WorkspaceError(f"worktree {worktree.path} does not reproduce its patch")
 
 
-def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> None:
+def rebuild_worktree(
+    control_repo: Path, worktree: Worktree, patch: bytes, files: Sequence[str]
+) -> None:
     """Replace ``worktree`` with a fresh checkout holding exactly ``patch``.
 
     Same path and branch, so a provider session bound to the path still resumes.
@@ -734,6 +774,8 @@ def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> No
     The patch is proven on a scratch checkout first. A patch can fail to rebuild
     its tree (a commit inside an embedded repository is only a gitlink in it), and
     the old checkout may then hold the only copy of the work, so it stays.
+    ``files`` is the list recorded with the patch: one stored before #334 under a
+    diff driver that prints nothing lacks a file the list still names.
     """
     rehearsal = Worktree(
         worktree.path.with_name(f"{worktree.path.name}-rebuild"),
@@ -743,12 +785,12 @@ def rebuild_worktree(control_repo: Path, worktree: Worktree, patch: bytes) -> No
         base_commit=worktree.base_commit,
     )
     try:
-        _checkout_verified(control_repo, rehearsal, patch)
+        _checkout_verified(control_repo, rehearsal, patch, files)
     finally:
         cleanup_worktree(control_repo, rehearsal)
     if not cleanup_worktree(control_repo, worktree):
         raise WorkspaceError(f"could not remove worktree {worktree.path}")
-    _checkout_verified(control_repo, worktree, patch)
+    _checkout_verified(control_repo, worktree, patch, files)
 
 
 def cleanup_worktree(repo_root: Path, worktree: Worktree) -> bool:
