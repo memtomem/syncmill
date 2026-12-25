@@ -243,7 +243,6 @@ lease goes to recovery.
 ```text
 rehearse the patch on a scratch checkout, then remove it
 copy the checkout as plain files to <run_root>/kept/<name>-<n>   (#338; no copy, no replacement)
-give its branch tip and HEAD a ref under refs/syncmill/kept/      (only commits beyond the base)
 cleanup_worktree(control, worktree)
 git worktree add -b <branch> <path> <base>
 git apply --binary -   (skipped for an empty patch)
@@ -260,12 +259,23 @@ worktree changes the control repository's admin state: `git worktree prune` remo
 object database and a damaged peer's entry, a reused admin name binds the kept directory to the new
 checkout's index, `git worktree move` can fail after it moved, and a branch rename can change a
 peer's HEAD. A copy touches none of that. It is plain files, written under a `.partial` name and
-renamed when done, with no link followed and the checkout's own `.git` stored as
-`.git.syncmill-kept` so the copy is no working tree. Its limits: it costs time and disk in
-proportion to the checkout, it holds working files and not what was only staged, a process still
-writing during the copy is not detected, and an embedded linked worktree or a submodule whose
-objects live outside the checkout is copied as files only. The copies go when the room's workspaces
-are cleaned up (`fresh`, `branch-from`, apply, close, prune); there is no cap and no eviction.
+renamed when done, with no link followed and the checkout's own `.git` file left out so the copy
+is no working tree. That file is found by asking the filesystem for `.git` and matching device and
+inode, since a case-insensitive volume can list it as `.GIT`; a copy that still has a `.git` at its
+top is not finished, and a checkout whose `.git` is a directory, a link or a file with a second
+name is not replaced. Its limits: it costs time and disk in
+proportion to the checkout, it holds working files and not what was only staged, the commits an
+agent made in the checkout get no ref (the branch is deleted and starts again at the base), a
+process still writing during the copy is not detected, and an embedded linked worktree or a
+submodule whose objects live outside the checkout is copied as files only. The copies go when the
+room's workspaces are cleaned up (`fresh`, `branch-from`, apply, close, prune); there is no cap and
+no eviction.
+
+Two parts of the first implementation were removed after review found new cases in each twice.
+It stored the checkout's `.git` in the copy under another name, chosen by comparing names, and it
+gave the old branch tip and HEAD a ref under `refs/syncmill/kept/`. The file holds only the path of
+the checkout's admin directory, so leaving it out loses nothing, and the refs had to tell an absent
+branch from an unreadable one for every state an agent can leave HEAD in.
 
 **The cost of a rebuild: ignored files leave the checkout.** Installed dependencies and caches an
 agent or gate left there are in the copy and no longer where the agent works, as after

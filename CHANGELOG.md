@@ -190,7 +190,8 @@ All notable changes to SyncMill are documented here.
   under the room's workspace, ignored files and embedded Git repositories
   included, and the command prints the path; `room show` lists them as
   `kept_checkouts`. The copy takes time and disk in proportion to the checkout.
-  It holds working files, not what was only staged, and is removed when the
+  It holds working files, not what was only staged or the commits an agent
+  made there, and is removed when the
   room's workspaces are cleaned up: a `fresh` or `branch-from` round,
   `room apply`, `room close` or `room prune`. If the copy cannot be made, the
   checkout is not replaced. A worktree that cannot be read as a patch, such as

@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -786,29 +786,46 @@ def _checkout_verified(
 #: Where a room keeps copies of the checkouts a rebuild replaced, beside
 #: ``worktrees/`` in the run root, so cleaning the room's workspaces removes them.
 KEPT_DIR = "kept"
-#: The name a copied checkout's own ``.git`` gets. Under its real name the copy
-#: would be a working tree of the admin directory the rebuilt checkout uses.
-KEPT_GIT_MARKER = ".git.syncmill-kept"
 _PARTIAL_SUFFIX = ".partial"
 
 
-def _copy_directory(source_fd: int, target: Path, *, top: bool = False) -> None:
+def _own_git_file(source_fd: int) -> tuple[int, int] | None:
+    """The device and inode of the ``.git`` file of the checkout open at
+    ``source_fd``, or ``None`` when it has none.
+
+    The file names the admin directory the rebuilt checkout will use, so a copy
+    holding it would be a working tree of that checkout's index. It is found by
+    asking the filesystem for ``.git`` and not by comparing names: on a
+    case-insensitive volume the entry can be listed as ``.GIT``. Anything else
+    under that name (a directory, a link, a file with a second name) is not what
+    Git wrote there, and leaving it out could lose content, so it is refused.
+    """
+    try:
+        info = os.stat(".git", dir_fd=source_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise WorkspaceError("its .git is not the file Git wrote for a linked worktree")
+    return info.st_dev, info.st_ino
+
+
+def _copy_directory(
+    source_fd: int, target: Path, *, leave_out: tuple[int, int] | None = None
+) -> None:
     """Copy the open directory ``source_fd`` into the new directory ``target``.
 
     No link is followed: a link is copied as a link, and a file or directory
     that became one since it was listed fails the copy. Sockets, fifos and
-    devices are left out. At the top, the checkout's own ``.git`` is stored under
-    :data:`KEPT_GIT_MARKER`, numbered if the checkout holds that name already.
+    devices are left out, and so is the entry of this directory whose device and
+    inode are ``leave_out``.
     """
     with os.scandir(source_fd) as entries:
         names = sorted(entry.name for entry in entries)
-    marker, number = KEPT_GIT_MARKER, 0
-    while marker in names:  # the checkout holds a file of that name already
-        number += 1
-        marker = f"{KEPT_GIT_MARKER}-{number}"
     for name in names:
         info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
-        copy = target / (marker if top and name == ".git" else name)
+        if (info.st_dev, info.st_ino) == leave_out:
+            continue
+        copy = target / name
         if stat.S_ISLNK(info.st_mode):
             os.symlink(os.readlink(name, dir_fd=source_fd), copy)
         elif stat.S_ISDIR(info.st_mode):
@@ -830,24 +847,17 @@ def _copy_directory(source_fd: int, target: Path, *, top: bool = False) -> None:
             os.utime(copy, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-def keep_checkout_copy(
-    checkout: Path,
-    kept_root: Path,
-    *,
-    before_final: Callable[[Path], Callable[[], None]] | None = None,
-) -> Path:
+def keep_checkout_copy(checkout: Path, kept_root: Path) -> Path:
     """Copy ``checkout`` as plain files to a new directory under ``kept_root``.
 
     The copy is what a rebuild leaves of the files its patch does not hold:
     ignored files, an embedded repository, what a failed attempt wrote. It is not
-    a Git working tree and the control repository does not know it. It is written
-    under a ``.partial`` name and renamed when done, so a directory without that
-    suffix is a copy that finished. A process still writing into the checkout
-    while it is copied is not detected.
-
-    ``before_final(kept)`` runs after the files are copied and before the copy
-    gets its final name, and returns how to undo what it did. If it raises, or
-    the rename fails after it, no finished copy is left.
+    a Git working tree and the control repository does not know it: the
+    checkout's own ``.git`` file is left out (:func:`_own_git_file`), and a copy
+    that still has a ``.git`` at its top is not finished. It is written under a
+    ``.partial`` name and renamed when done, so a directory without that suffix
+    is a copy that finished. A process still writing into the checkout while it
+    is copied is not detected.
     """
     try:
         try:
@@ -866,22 +876,19 @@ def keep_checkout_copy(
         source_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.mkdir(partial, 0o700)  # fails if another attempt owns the name
-            undo: Callable[[], None] | None = None
             try:
-                _copy_directory(source_fd, partial, top=True)
-                if before_final is not None:
-                    undo = before_final(kept)
+                _copy_directory(source_fd, partial, leave_out=_own_git_file(source_fd))
+                if os.path.lexists(partial / ".git"):
+                    raise WorkspaceError("the copy would be a Git working tree")
                 if os.path.lexists(kept):
                     raise WorkspaceError(f"{kept} appeared while the copy was made")
                 os.rename(partial, kept)
             except BaseException:
-                if undo is not None:
-                    undo()
                 shutil.rmtree(partial, ignore_errors=True)
                 raise
         finally:
             os.close(source_fd)
-    except OSError as exc:
+    except (OSError, WorkspaceError) as exc:
         raise WorkspaceError(
             f"could not keep a copy of worktree {checkout}, so it was not replaced: {exc}"
         ) from exc
@@ -893,13 +900,21 @@ def kept_checkouts(run_root: Path) -> list[Path]:
 
     def order(path: Path) -> tuple[str, int, str]:
         name, _, number = path.name.rpartition("-")
-        return (name, int(number), "") if number.isdigit() else (path.name, 0, number)
+        if number.isascii() and number.isdigit():
+            return name, int(number), ""
+        return path.name, 0, number
 
+    kept_root = run_root / KEPT_DIR
     try:
-        with os.scandir(run_root / KEPT_DIR) as entries:
+        # A ``kept`` that is a link is not a directory this module made.
+        descriptor = os.open(kept_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        with os.scandir(descriptor) as entries:
             return sorted(
                 (
-                    Path(entry.path)
+                    kept_root / entry.name
                     for entry in entries
                     if entry.is_dir(follow_symlinks=False)
                     and not entry.name.endswith(_PARTIAL_SUFFIX)
@@ -908,61 +923,8 @@ def kept_checkouts(run_root: Path) -> list[Path]:
             )
     except OSError:
         return []
-
-
-def _keep_commits(control_repo: Path, worktree: Worktree, kept: Path) -> Callable[[], None]:
-    """Give the commits the old checkout pointed at a ref that outlives its branch,
-    and return how to remove those refs again.
-
-    ``cleanup_worktree`` deletes the branch, and an agent may have committed on it
-    or on a detached HEAD. The refs are under ``refs/syncmill/kept/``, not
-    ``refs/heads/``: no branch of an agent or a peer is renamed or can collide.
-    A branch the agent renamed or deleted, and a HEAD on a branch without a
-    commit, have nothing to keep and are not errors.
-    """
-    env = isolated_git_env()
-    admin = worktree.git_dir or trusted_admin_dir(control_repo, worktree.path)
-
-    def git(*argv: str) -> subprocess.CompletedProcess:
-        return _run_git(
-            ["git", *argv], cwd=str(control_repo), env=env, capture_output=True, text=True
-        )
-
-    commits: dict[str, str] = {}
-    branch = git("rev-parse", "--verify", "--quiet", f"refs/heads/{worktree.branch}^{{commit}}")
-    if branch.returncode == 0:
-        commits["branch"] = branch.stdout.strip()
-    head = git("--git-dir", str(admin), "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head.returncode == 0:
-        commits["head"] = head.stdout.strip()
-    elif git("--git-dir", str(admin), "symbolic-ref", "--quiet", "HEAD").returncode != 0:
-        # Neither a commit nor a branch name: HEAD itself is unreadable.
-        raise WorkspaceError(
-            f"could not read the HEAD of worktree {worktree.path}, so it was not replaced"
-        )
-    created: list[str] = []
-
-    def undo() -> None:
-        for ref in created:
-            git("update-ref", "-d", ref)
-
-    for label, commit in commits.items():
-        if commit == worktree.base_commit or (
-            label == "head" and commit == commits.get("branch")
-        ):
-            continue
-        ref = f"refs/syncmill/kept/{kept.name}/{label}"
-        proc = git("update-ref", ref, commit, "")
-        if proc.returncode != 0:
-            undo()
-            raise command_error(
-                WorkspaceError,
-                f"could not keep the {label} commit of worktree {worktree.path}, "
-                "so it was not replaced",
-                proc.stderr,
-            )
-        created.append(ref)
-    return undo
+    finally:
+        os.close(descriptor)
 
 
 def rebuild_worktree(
@@ -981,10 +943,10 @@ def rebuild_worktree(
     repair of the tree in place, which would have to reason about ignore rules
     the old tree changed, embedded repositories and directory collisions. So the
     old files are copied first (:func:`keep_checkout_copy`, by default to
-    ``kept/`` beside the checkout) and its commits get a ref
-    (:func:`_keep_commits`); if either fails, nothing is replaced and no copy or
-    ref is left. The copy holds
-    working files, not what was only staged.
+    ``kept/`` beside the checkout); if that fails, nothing is replaced and no
+    copy is left. The copy holds working files: not what was only staged, and
+    not the commits an agent made in the checkout, whose branch is deleted and
+    starts again at the base.
 
     The patch is proven on a scratch checkout before that. ``files`` is the list
     recorded with the patch: one stored before #334 under a diff driver that
@@ -1001,11 +963,7 @@ def rebuild_worktree(
         _checkout_verified(control_repo, rehearsal, patch, files)
     finally:
         cleanup_worktree(control_repo, rehearsal)
-    kept = keep_checkout_copy(
-        worktree.path,
-        kept_root or worktree.path.parent / KEPT_DIR,
-        before_final=lambda kept: _keep_commits(control_repo, worktree, kept),
-    )
+    kept = keep_checkout_copy(worktree.path, kept_root or worktree.path.parent / KEPT_DIR)
     if not cleanup_worktree(control_repo, worktree):
         raise WorkspaceError(
             f"could not remove worktree {worktree.path}; its files were copied to {kept}"
