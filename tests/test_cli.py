@@ -420,7 +420,10 @@ def _compare_room(tmp_path, *, prompt="p", files=("a",)):
     store.finish_round(room["id"], rnd["id"])
     closed: list[bool] = []
     coordinator = types.SimpleNamespace(
-        store=store, repo_root=tmp_path, close=lambda: closed.append(True)
+        store=store,
+        repo_root=tmp_path,
+        close=lambda: closed.append(True),
+        kept_checkouts=lambda room_id: [],  # this room has no workspace
     )
     return room["id"], manifest["candidate_id"], coordinator, closed
 

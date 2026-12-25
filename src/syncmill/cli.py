@@ -3181,7 +3181,7 @@ def _kept_checkouts_reported(coordinator: RoomCoordinator, room_id: str) -> Iter
 
     def kept() -> list[str]:
         try:
-            return coordinator.store.kept_checkouts(room_id)
+            return coordinator.kept_checkouts(room_id)
         except Exception:  # a hint must not replace the round's own outcome
             return []
 
@@ -3192,8 +3192,8 @@ def _kept_checkouts_reported(coordinator: RoomCoordinator, room_id: str) -> Iter
         new = [path for path in kept() if path not in before]
         for path in new:
             echo(
-                f"[syncmill] A member's checkout was copied before it was rebuilt from "
-                f"its patch. The copy is in {_shown(path)}",
+                f"[syncmill] A member's checkout was copied before a rebuild from its "
+                f"patch was started. The copy is in {_shown(path)}",
                 err=True,
             )
         if new:
@@ -3216,7 +3216,10 @@ def room_show(room_id: str, repo: Path) -> None:
         room = coordinator.store.get_room(room_id)
         room["candidates"] = coordinator.store.list_candidates(room_id)
         room["events"] = coordinator.store.events(room_id)
-        room["kept_checkouts"] = coordinator.store.kept_checkouts(room_id)
+        try:
+            room["kept_checkouts"] = coordinator.kept_checkouts(room_id)
+        except RoomError as exc:  # the room is still shown; no list is not an empty one
+            room["kept_checkouts_error"] = str(exc)
         echo(terminal_json(room))
     except RoomError as exc:
         raise click.ClickException(str(exc)) from exc

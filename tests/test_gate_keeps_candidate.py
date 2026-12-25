@@ -394,6 +394,30 @@ def test_room_failed_rebuild_freezes_the_room_instead_of_reusing_the_tree(
         coordinator.close()
 
 
+def test_room_does_not_rebuild_a_worktree_its_gate_left_unreadable(git_repo, tmp_path):
+    # A repository without a commit cannot be recorded in a patch, so after this
+    # gate the worktree cannot be compared with the candidate. It is left as it
+    # is: no copy, no rebuild.
+    coordinator = RoomCoordinator(
+        _room_config(tmp_path, ["git init -q unborn"]), git_repo, agents=[_RoundAgent("claude")]
+    )
+    try:
+        room = coordinator.create("go", ["claude"])
+        with pytest.raises(RoomError, match="so it was not rebuilt"):
+            coordinator.run_round(room["id"])
+
+        assert coordinator.store.get_room(room["id"])["state"] == "recovery_required"
+        workspace = coordinator.store.list_workspaces(room["id"])[0]
+        path = Path(workspace["path"])
+        assert (path / "round1.txt").exists()
+        assert (path / "unborn" / ".git").is_dir()
+        assert not (Path(workspace["run_root"]) / "kept").exists()
+        kinds = {event["kind"] for event in coordinator.store.events(room["id"])}
+        assert not kinds & {"workspace.rebuilding", "workspace.rebuilt"}
+    finally:
+        coordinator.close()
+
+
 def test_room_keeps_a_checkout_its_patch_cannot_rebuild(git_repo, tmp_path):
     # A commit inside an embedded repository is only a gitlink in the patch, so
     # the retained checkout holds the only copy of that work.
@@ -474,6 +498,12 @@ def test_rebuild_restores_the_patch_and_drops_everything_else(git_repo, tmp_path
 
 def _git_out(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def _git_ok(cwd: Path, *args: str) -> str:
+    """Git for a test's setup: a command that fails must not pass for the state."""
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
 
 
 def test_the_copy_keeps_links_modes_and_a_nested_history_and_is_no_worktree(
@@ -577,13 +607,17 @@ def _refs(repo: Path) -> dict[str, str]:
 
 def test_commits_in_the_checkout_do_not_stop_the_rebuild_and_get_no_ref(git_repo, tmp_path):
     worktree, base = _linked_worktree(git_repo, tmp_path)
-    _git_out(worktree.path, *_COMMIT, "-m", "on the branch")
-    _git_out(worktree.path, "checkout", "-q", "--detach", base)
-    _git_out(worktree.path, *_COMMIT, "-m", "detached")
-    _git_out(git_repo, "branch", "peer", base)
+    _git_ok(worktree.path, *_COMMIT, "-m", "on the branch")
+    _git_ok(worktree.path, "checkout", "-q", "--detach", base)
+    _git_ok(worktree.path, *_COMMIT, "-m", "detached")
+    _git_ok(git_repo, "branch", "peer", base)
     (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
     before = _refs(git_repo)
     assert before["refs/heads/linked-branch"] != base
+    assert _git_out(worktree.path, "symbolic-ref", "-q", "HEAD").returncode != 0  # detached
+    assert _git_ok(worktree.path, "rev-parse", "HEAD") not in (
+        base, before["refs/heads/linked-branch"],
+    )
 
     kept = rebuild_worktree(git_repo, worktree, b"", [])
 
@@ -595,21 +629,24 @@ def test_commits_in_the_checkout_do_not_stop_the_rebuild_and_get_no_ref(git_repo
 
 def test_a_renamed_branch_does_not_stop_the_rebuild(git_repo, tmp_path):
     worktree, base = _linked_worktree(git_repo, tmp_path)
-    _git_out(worktree.path, *_COMMIT, "-m", "work")
-    work = _git_out(worktree.path, "rev-parse", "HEAD").stdout.strip()
-    _git_out(worktree.path, "branch", "-m", "wip")
+    _git_ok(worktree.path, *_COMMIT, "-m", "work")
+    work = _git_ok(worktree.path, "rev-parse", "HEAD")
+    _git_ok(worktree.path, "branch", "-m", "wip")
+    assert _git_ok(worktree.path, "symbolic-ref", "HEAD") == "refs/heads/wip"
     (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
 
     kept = rebuild_worktree(git_repo, worktree, b"", [])
 
     assert (kept / "debris.txt").exists()
     assert capture_changes(worktree.path, base, git_dir=trusted_admin_dir(git_repo, worktree.path)).patch == ""
-    assert _git_out(git_repo, "rev-parse", "refs/heads/wip").stdout.strip() == work
+    assert _git_ok(git_repo, "rev-parse", "refs/heads/wip") == work
 
 
 def test_an_unborn_head_does_not_stop_the_rebuild(git_repo, tmp_path):
     worktree, base = _linked_worktree(git_repo, tmp_path)
-    _git_out(worktree.path, "checkout", "-q", "--orphan", "wip")
+    _git_ok(worktree.path, "checkout", "-q", "--orphan", "wip")
+    assert _git_ok(worktree.path, "symbolic-ref", "HEAD") == "refs/heads/wip"
+    assert _git_out(worktree.path, "rev-parse", "--verify", "-q", "HEAD").returncode != 0
     (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
 
     kept = rebuild_worktree(git_repo, worktree, b"", [])
@@ -623,13 +660,22 @@ def test_the_checkout_git_file_is_left_out_under_any_name_the_filesystem_gives_i
 ):
     worktree, base = _linked_worktree(git_repo, tmp_path)
     (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
-    os.rename(worktree.path / ".git", worktree.path / ".GIT")
-    if not os.path.lexists(worktree.path / ".git"):
-        pytest.skip("this filesystem is case-sensitive: .GIT is an ordinary file there")
+    if os.path.lexists(worktree.path / ".GIT"):
+        # Case-insensitive: the one file answers to both names, and is listed
+        # under the name it was last given.
+        os.rename(worktree.path / ".git", worktree.path / ".GIT")
+        assert ".GIT" in os.listdir(worktree.path)
+        expected = ["README.md", "work.txt"]
+    else:
+        # Case-sensitive: .GIT is an ordinary file of the agent's, and is kept.
+        (worktree.path / ".GIT").write_text("an ordinary file\n", encoding="utf-8")
+        expected = [".GIT", "README.md", "work.txt"]
 
     kept = rebuild_worktree(git_repo, worktree, b"", [])
 
-    assert sorted(os.listdir(kept)) == ["README.md", "work.txt"]
+    assert sorted(os.listdir(kept)) == expected
+    if ".GIT" in expected:
+        assert (kept / ".GIT").read_text() == "an ordinary file\n"
     assert _git_out(kept, "rev-parse", "--is-inside-work-tree").returncode != 0
 
 
@@ -693,11 +739,15 @@ def test_a_linked_kept_directory_lists_nothing(tmp_path):
     assert kept_checkouts(run_root) == []
 
 
-def test_a_copy_name_ending_in_a_digit_that_is_no_number_is_still_listed(tmp_path):
-    for name in ("claude-abc-2", "claude-abc-\u00b2", "claude-abc-\u0663"):
+def test_only_an_ascii_number_orders_a_copy_among_its_checkouts_copies(tmp_path):
+    # SUPERSCRIPT TWO is a digit int() refuses; ARABIC-INDIC DIGIT THREE is one
+    # it reads as 3, which would sort that directory between 2 and 10.
+    for name in ("claude-abc-10", "claude-abc-\u0663", "claude-abc-2", "claude-abc-\u00b2"):
         (tmp_path / "kept" / name).mkdir(parents=True)
 
-    assert len(kept_checkouts(tmp_path)) == 3
+    assert [path.name for path in kept_checkouts(tmp_path)] == [
+        "claude-abc-2", "claude-abc-10", "claude-abc-\u00b2", "claude-abc-\u0663",
+    ]
 
 
 def test_copies_are_listed_in_the_order_they_were_made(tmp_path):

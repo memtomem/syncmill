@@ -484,7 +484,7 @@ def _unborn(workdir: Path, name: str = "unborn") -> Path:
 
 
 def _kept(room) -> list[Path]:
-    return [Path(path) for path in room.coordinator.store.kept_checkouts(room.room_id)]
+    return [Path(path) for path in room.coordinator.kept_checkouts(room.room_id)]
 
 
 def _unchanged_by_a_refusal(room, before: dict) -> None:
@@ -1239,6 +1239,41 @@ def cli_room(monkeypatch, git_repo, tmp_path):
 
 def _invoke(*args: str):
     return CliRunner().invoke(cli, ["room", "repair", *args])
+
+
+def test_copies_are_listed_only_under_a_run_root_that_is_the_rooms_own(cli_room, capsys):
+    coordinator, room_id = cli_room.coordinator, cli_room.room_id
+    workspace = next(
+        value
+        for value in coordinator.store.list_workspaces(room_id)
+        if value["member_id"] == "claude"
+    )
+    (Path(workspace["path"]) / "debris.txt").write_text("debris\n", encoding="utf-8")
+    plan = coordinator.build_repair_plan(cli_room.parent["id"], "fix it")
+    coordinator.run_round(room_id, plan.prompt, target=plan)
+    run_root = Path(workspace["run_root"])
+    (kept,) = (run_root / "kept").iterdir()
+
+    assert coordinator.kept_checkouts(room_id) == [str(kept)]
+    shown = json.loads(CliRunner().invoke(cli, ["room", "show", room_id]).output)
+    assert shown["kept_checkouts"] == [str(kept)]
+
+    # The recorded run root now names a link to a directory that is not the room's.
+    elsewhere = run_root.with_name("elsewhere")
+    run_root.rename(elsewhere)
+    run_root.symlink_to(elsewhere)
+
+    with pytest.raises(RoomError, match="unsafe paths"):
+        coordinator.kept_checkouts(room_id)
+    result = CliRunner().invoke(cli, ["room", "show", room_id])
+    assert result.exit_code == 0, result.output
+    shown = json.loads(result.output)
+    assert "kept_checkouts" not in shown
+    assert "unsafe paths" in shown["kept_checkouts_error"]
+    capsys.readouterr()
+    with cli_module._kept_checkouts_reported(coordinator, room_id):
+        pass
+    assert capsys.readouterr().err == ""
 
 
 def _token(output: str) -> str:

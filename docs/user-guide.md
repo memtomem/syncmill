@@ -439,11 +439,13 @@ A gate validates and does not contribute. Anything it writes, such as a test rep
 reformatted file, stays out of the candidate's patch, so use check modes
 (`ruff format --check`, not `ruff format`). In a Room, a gate that changes the worktree
 causes that member's checkout to be rebuilt from its patch. Ignored files, such as
-installed dependencies, are then no longer in the checkout. Nothing is deleted: the old
-files are copied first, which takes time and disk for a large checkout, and the command
-prints where (`room show` lists the copies as `kept_checkouts`). They stay until the room's
-workspaces are cleaned up by a `fresh` or `branch-from` round, `room apply`, `room close`
-or `room prune`. To avoid the rebuild, have the gate write its output to an ignored path.
+installed dependencies, are then no longer in the checkout. The old working files are
+copied first, which takes time and disk for a large checkout, and the command prints where
+(`room show` lists the copies as `kept_checkouts`). The copy does not hold what was only
+staged, commits an agent made in the checkout, or sockets, fifos and devices. The copies
+stay until the room's workspaces are cleaned up by a `fresh` or `branch-from` round,
+`room apply`, `room close` or `room prune`. To avoid the rebuild, have the gate write its
+output to an ignored path.
 
 ### Real-agent troubleshooting checklist
 

@@ -3371,11 +3371,6 @@ class RoomStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def kept_checkouts(self, room_id: str) -> list[str]:
-        """The copies rebuilds left under this room's current workspaces (#338)."""
-        roots = sorted({value["run_root"] for value in self.list_workspaces(room_id)})
-        return [str(path) for root in roots for path in kept_checkouts(Path(root))]
-
     def update_workspace_session(
         self, room_id: str, member_id: str, provider_session_id: str | None
     ) -> None:
@@ -6071,6 +6066,23 @@ class RoomCoordinator:
                     raise RoomError("retained room workspace Git binding is invalid")
             validated.append((value, control_repo, worktree_path))
         return room, validated
+
+    def kept_checkouts(self, room_id: str) -> list[str]:
+        """The copies rebuilds left under this room's current workspaces (#338).
+
+        Each recorded run root passes the check a cleanup makes before it
+        deletes there (:meth:`_validated_run_root`), so a record that names a
+        link, or a directory that is not this room's, raises ``RoomError``
+        instead of listing what is in it.
+        """
+        room = self.store.get_room(room_id)
+        roots = sorted(
+            {
+                self._validated_run_root(room, value["run_root"])
+                for value in self.store.list_workspaces(room_id)
+            }
+        )
+        return [str(path) for root in roots for path in kept_checkouts(root)]
 
     def _cleanup_workspaces(self, room_id: str) -> None:
         values = self.store.list_workspaces(room_id)
