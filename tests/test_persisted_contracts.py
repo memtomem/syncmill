@@ -181,6 +181,42 @@ def test_workflow_ids_are_pinned():
     assert workflow_final_run_id("wf-1") == "wf-1-final"
 
 
+def test_stopped_patch_name_is_pinned():
+    # Stored: the file name of a failed run's unfinished diff; the manifest entry
+    # holds only the index. Used: `diff --stopped N` derives the name again.
+    from syncmill.artifacts import stopped_patch_name
+
+    assert stopped_patch_name(1) == "stopped-1.patch"
+    assert stopped_patch_name(12) == "stopped-12.patch"
+
+
+def test_a_stored_stopped_work_entry_stays_readable(tmp_path):
+    # Stored: a failed run's manifest entry and file, written out by hand so a
+    # field renamed in both the writer and the reader still fails here.
+    import json
+
+    from syncmill.artifacts import ArtifactStore
+
+    store = ArtifactStore(tmp_path, "project")
+    run_dir = store.root / "run-1"
+    run_dir.mkdir()
+    (run_dir / "stopped-2.patch").write_bytes(b"patch\n")
+    (run_dir / "manifest.json").write_text(json.dumps({
+        "schema_version": 1, "run_id": "run-1", "project_id": "project",
+        "state": "failed",
+        "stopped_work": [{
+            "index": 2,
+            "agent_id": "codex",
+            "patch_sha256":
+                "612f1fa5282cf336e3c251d40d7d937f502ecb29c4e479ea4c334716150ab27b",
+            "patch_bytes": 6,
+            "files_changed_count": 1,
+        }],
+    }))
+    assert store.stopped_indexes("run-1") == [2]
+    assert store.stopped_patch("run-1", 2) == b"patch\n"
+
+
 def test_memory_namespace_names_are_pinned():
     # Stored: every memory row's namespace, every day file's name, and the
     # LangGraph store namespace. Used: reads, GC and purge re-derive them; a

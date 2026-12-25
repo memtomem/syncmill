@@ -27,13 +27,17 @@ from syncmill.rooms import (
     RoomCoordinator,
     RoomError,
     RoundLesson,
-    patch_has_gitlink,
     render_repair_task,
     round_conversation_status,
     round_expected_members,
     round_provenance_status,
 )
-from syncmill.worktree import WorkspaceError, capture_changes, trusted_admin_dir
+from syncmill.worktree import (
+    WorkspaceError,
+    capture_changes,
+    patch_has_gitlink,
+    trusted_admin_dir,
+)
 
 from test_rooms import WritingAgent
 

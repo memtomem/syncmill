@@ -72,6 +72,7 @@ from syncmill.worktree import (
     cleanup_worktree,
     fingerprint_matches,
     like_stored,
+    patch_has_gitlink,
     rebuild_worktree,
     repository_fingerprint,
     trusted_admin_dir,
@@ -398,19 +399,6 @@ def render_repair_task(
         "that candidate's patch. Ignored files, such as installed dependencies, "
         "may be missing.\n\n" + "\n\n".join(parts)
     )
-
-
-_GITLINK_HEADER = re.compile(
-    rb"^(?:(?:new file mode|deleted file mode|old mode|new mode) 160000"
-    rb"|index [0-9a-f]+\.\.[0-9a-f]+ 160000)$",
-    re.MULTILINE,
-)
-
-
-def patch_has_gitlink(patch: bytes) -> bool:
-    """Whether a captured patch records an embedded repository. A patch holds
-    only the commit id of one, so it cannot rebuild that repository's files."""
-    return _GITLINK_HEADER.search(patch) is not None
 
 
 def _gate_settings_record(gate: GateConfig) -> dict[str, Any]:

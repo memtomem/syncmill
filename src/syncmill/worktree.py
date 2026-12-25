@@ -215,6 +215,15 @@ class CapturedChanges:
     patch: str
 
 
+@dataclass(frozen=True)
+class StoppedAttempt:
+    """An attempt that hit a limit, and the worktree still holding its edits."""
+
+    index: int  # 1-based position in the run: route attempt, competitor, stage
+    agent_id: str
+    worktree: Worktree
+
+
 def trusted_admin_dir(control_repo: Path, worktree_path: Path) -> Path:
     """The admin directory of ``worktree_path`` in ``control_repo``, found from
     the control side alone.
@@ -277,6 +286,19 @@ def pinned_git_env(
         env["GIT_DIR"] = str(git_dir)
         env["GIT_WORK_TREE"] = str(workdir)
     return env
+
+
+_GITLINK_HEADER = re.compile(
+    rb"^(?:(?:new file mode|deleted file mode|old mode|new mode) 160000"
+    rb"|index [0-9a-f]+\.\.[0-9a-f]+ 160000)$",
+    re.MULTILINE,
+)
+
+
+def patch_has_gitlink(patch: bytes) -> bool:
+    """Whether a captured patch records an embedded repository. A patch holds
+    only the commit id of one, so it cannot rebuild that repository's files."""
+    return _GITLINK_HEADER.search(patch) is not None
 
 
 def capture_changes(
@@ -862,6 +884,7 @@ class WorktreePool:
         require_supported_platform()
         self._snapshot = snapshot
         self._seed_patch = seed_patch
+        self._stopped: list[StoppedAttempt] = []
         self._repo_root = snapshot.control_repo if snapshot is not None else repo_root
         self._task_id = task_id
         self._worktrees: list[Worktree] = []
@@ -977,6 +1000,15 @@ class WorktreePool:
         self._worktrees.append(worktree)
         return worktree
 
+    def note_stopped(self, index: int, agent_id: str, worktree: Worktree) -> None:
+        """Remember that ``worktree`` holds the edits of an attempt stopped at a
+        limit. Only a note: the Supervisor captures it, and only if the run fails."""
+        self._stopped.append(StoppedAttempt(index, agent_id, worktree))
+
+    @property
+    def stopped_attempts(self) -> list[StoppedAttempt]:
+        return list(self._stopped)
+
     @property
     def worktrees(self) -> list[Worktree]:
         """Every worktree acquired so far (a fresh copy)."""
@@ -1018,6 +1050,16 @@ class WorktreePool:
     @property
     def recovery_path(self) -> Path | None:
         return self._snapshot.run_root if self._snapshot is not None else None
+
+    @property
+    def retention_recorded(self) -> bool:
+        """Whether the marker ``retain()`` writes is on disk. Without it the
+        sweep deletes the workspace once this process has exited."""
+        root = self.recovery_path
+        try:
+            return root is not None and (root / _RECOVERY_MARKER).is_file()
+        except OSError:
+            return False
 
 
 def write_run_sentinel(run_root: Path) -> None:

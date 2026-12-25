@@ -25,6 +25,7 @@ from syncmill.strategies.base import (
     _gate_span,
     _handoff_item,
     _no_stages_failure,
+    _note_stopped,
     _progress_skipped,
     _progress_started,
     _trace_attempt,
@@ -132,6 +133,7 @@ class PipelineStrategy:
             node_id = f"stage:{stage}:{agent.agent_id}"
             parent = prev_node if prev_node is not None else "run"
             if result.status != TaskStatus.COMPLETED:
+                _note_stopped(result, worktree, pool, stage + 1)
                 # The broken stage still leaves its span; later stages never ran.
                 _trace_attempt(tracer, _attempt_span(
                     agent.agent_id,

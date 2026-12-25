@@ -21,6 +21,7 @@ from syncmill.strategies.base import (
     _enrich_prompt,
     _gate_accepts,
     _gate_span,
+    _note_stopped,
     _progress_fallback,
     _progress_skipped,
     _progress_started,
@@ -89,6 +90,7 @@ class RouteStrategy:
             # closes the agent's circuit even if its diff is later gate-rejected
             # (a quality verdict, not an execution failure).
             _breaker_record(breaker, agent.agent_id, result.status)
+            _note_stopped(result, worktree, pool, i + 1)
             node_id = f"attempt:{agent.agent_id}:{i}"
             # Accept only a completed result that also clears the quality gate;
             # a gate failure downgrades the result and falls through to the next

@@ -15,6 +15,12 @@ All notable changes to SyncMill are documented here.
   applied to the checkout, where the agents' working copies are and which
   `syncmill recover --discard` command deletes them. stdout, exit codes and
   what is kept do not change. `board run` and Rooms are unchanged.
+- The edits of an agent stopped by a timeout or turn limit are kept when a
+  `route`, `compete` or `pipeline` run fails. They used to be deleted with the
+  worktree. The error message names the command that shows them,
+  `syncmill diff <run-id> --stopped N`. The run still counts as failed and
+  `apply` refuses it. If the edits cannot be saved as a diff, the workspace is
+  kept and its path is shown.
 - A result now says when the agent's CLI reported denied tool calls. Claude
   Code exits normally after its permission system refused the agent's edits,
   so a claude run with Claude Code settings that allow nothing extra used to

@@ -1485,13 +1485,49 @@ the **underscored** env prefix `SYNCMILL_KIMI_CODE__…`.
 after another and `council` calls each agent once per phase, so those add up: three
 agents that all hang can hold a `route` run for three times the limit. A workflow also
 has its own deadline (`[workflow]`), which its nodes share. The default is 45 minutes
-because tasks on a real repository, with its test suite, were measured at 25 to 35. An
-agent stopped at a limit loses its edits in a plain `run`, so set the limit above what
-the task needs, and lower it (`--timeout 300`) for a quick question.
+because tasks on a real repository, with its test suite, were measured at 25 to 35. Set the
+limit above what the task needs, and lower it (`--timeout 300`) for a quick question.
 
 `max_turns` limits claude's turns and is unset by default; the timeout still applies.
 Set it if you want a second bound on cost. A run stopped by either limit names the
 setting to raise.
+
+#### Getting back the work of a stopped agent
+
+When a `route`, `compete` or `pipeline` run fails, SyncMill keeps the edits of each agent
+that a timeout or turn limit stopped. The error message ends with the command that shows
+them; the number is the agent's place in the run:
+
+```bash
+syncmill diff <run-id> --stopped 1
+```
+
+This is unfinished work. The run still counts as failed and `syncmill apply` refuses it.
+To use the edits, write them to a new private file outside the repository, read them, and
+apply them yourself from the repository's root:
+
+```bash
+patch=$(mktemp)
+syncmill diff <run-id> --stopped 1 > "$patch"
+less "$patch"
+git apply --check --whitespace=nowarn "$patch"
+git apply --whitespace=nowarn "$patch"
+```
+
+This skips the check `syncmill apply` makes that your files have not changed since the run,
+and the `[gate]` commands that `syncmill apply --verify` runs.
+
+- The diff holds every file Git does not ignore, including temporary ones the agent had
+  not removed yet. Check it for secrets before you share it.
+- A `pipeline` diff includes the earlier stages' edits. A diff from `syncmill continue`
+  includes the edits of the run it continued if those were still waiting to be applied,
+  so apply one or the other, not both.
+- It is removed with the failed run, by `runs prune` or the `[runs] keep_last` limit.
+- If the edits cannot be saved as a diff (over 32 MiB, or the agent created a Git
+  repository inside yours), the message gives the
+  path of the kept workspace instead.
+- Edits are still lost when another agent finished the task, in `council` and `decompose`,
+  and in workflows.
 
 ### Stream traces to Phoenix
 

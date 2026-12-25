@@ -19,7 +19,7 @@ uv run syncmill run --dry-run "<prompt>"   # print bounded RunPlan; no agent sta
 uv run syncmill run "<prompt>"       # run a task through the orchestration pipeline
 uv run syncmill run "<prompt>" -a claude   # force one agent, no fallback
 uv run syncmill runs list            # list durable winners
-uv run syncmill diff <run-id>        # review a retained winner
+uv run syncmill diff <run-id>        # review a retained winner; --stopped N = the unfinished diff attempt N left in a failed run
 uv run syncmill apply <run-id>       # explicitly apply a retained winner
 uv run syncmill apply <run-id> --detach   # durable detached apply worker (survives this process; inspect via `syncmill tui`)
 uv run syncmill recover [<run-id>]   # reconcile a standalone artifact apply interrupted by a crash (completed/not-applied/manual-recovery); room applies use `room recover`
@@ -122,6 +122,7 @@ Rules that must hold:
 
 - Project/run ids are single path components; directories below the root are not symlinks; artifact files are regular, singly linked files. Unsafe access raises `ArtifactError`. An explicit manifest `run_id`/`project_id` must match its location (missing legacy fields stay readable, no read-time writes).
 - Read result sidecars with `read_result`, never by reopening `RunArtifact.path`. Apply/check/rollback pass the same digest-verified patch bytes to Git over stdin, with argv from `worktree.git_apply_argv` (`--whitespace=nowarn`; `test_apply_whitespace.py` guards literal `["git", "apply", ...]`).
+- A failed run's unfinished diffs (`stopped-<n>.patch`, manifest `stopped_work`) are never its result: `winner.patch` stays empty and apply/continue refuse. Only route/compete/pipeline note them (`WorktreePool.note_stopped`); `Supervisor._keep_stopped_work` captures after the save, never changes the outcome, and retains the workspace when it cannot keep a diff.
 - `list_detailed` reports each omitted directory or symlink entry as a `SkippedRun` (regular files such as `.apply.lock` are ignored, not skipped) (raw name + fixed reason category; render with `printable_name`) so listings never show a corrupt-only store as healthy-empty; skipped entries are never repaired or pruned. A runs root replaced mid-enumeration (`ESTALE`) raises.
 - The state root and its ancestors are trusted: this blocks traversal and symlink redirection, not a same-credential actor.
 

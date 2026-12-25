@@ -65,6 +65,17 @@ VERIFY_NEEDS_GATE = (
 )
 
 
+#: Largest unfinished diff kept beside a failed run. A larger one keeps its
+#: workspace instead (``Supervisor._keep_stopped_work``).
+STOPPED_PATCH_MAX_BYTES = 32 * 1024 * 1024
+
+
+def stopped_patch_name(index: int) -> str:
+    """File name of a kept unfinished diff. Never stored: the writer and the
+    reader both derive it from the attempt's index."""
+    return f"stopped-{index}.patch"
+
+
 def _git_timed_out(proc: subprocess.CompletedProcess) -> bool:
     """Exact _run_git-timeout detection: rc 124 AND its timeout note.
 
@@ -1192,6 +1203,92 @@ class ArtifactStore:
         data = self._io.read(artifact.path / "winner.patch")
         if _digest(data) != artifact.manifest.get("patch_sha256"):
             raise ArtifactError(f"patch digest mismatch for run {run_id}")
+        return data
+
+    @_artifact_access
+    def keep_stopped(
+        self, run_id: str, index: int, agent_id: str, patch: bytes, files_changed: int
+    ) -> None:
+        """Keep an unfinished diff beside a failed run, never as its result.
+
+        The lock covers the state check, the file and the manifest entry, so a
+        concurrent manifest update cannot drop the entry. It does not wait: the
+        caller still holds the worktree and keeps that instead when this raises,
+        as it does when the run was pruned meanwhile.
+        """
+        if len(patch) > STOPPED_PATCH_MAX_BYTES:
+            raise ArtifactError(
+                f"unfinished diff is {len(patch)} bytes; "
+                f"the limit is {STOPPED_PATCH_MAX_BYTES}"
+            )
+        with self.apply_lock(blocking=False):
+            artifact = self._load_pinned(run_id)
+            current = artifact.manifest
+            if current.get("state") != "failed":
+                raise ArtifactError(
+                    f"run {run_id} is {current.get('state')!r}, not failed"
+                )
+            # Checked as the reader will: an entry it refuses would make this
+            # diff unreadable after the caller has let the worktree go.
+            entries = self._stopped_entries(artifact)
+            if index in entries:
+                raise ArtifactError(f"run {run_id} already kept unfinished work {index}")
+            replacement = {
+                **current,
+                "stopped_work": [*entries.values(), {
+                    "index": index,
+                    "agent_id": agent_id,
+                    "patch_sha256": _digest(patch),
+                    "patch_bytes": len(patch),
+                    "files_changed_count": files_changed,
+                }],
+                "updated_at": _now(),
+            }
+            self._stopped_entries(RunArtifact(run_id, artifact.path, replacement))
+            self._io.write(artifact.path / stopped_patch_name(index), patch)
+            self._compare_and_swap_manifest(artifact.path, current, replacement)
+
+    def _stopped_entries(self, artifact: RunArtifact) -> dict[int, dict[str, Any]]:
+        entries = artifact.manifest.get("stopped_work", [])
+        valid = {
+            entry["index"]: entry
+            for entry in (entries if isinstance(entries, list) else ())
+            if isinstance(entry, dict)
+            and type(entry.get("index")) is int and entry["index"] > 0
+            and type(entry.get("patch_bytes")) is int
+            and 0 < entry["patch_bytes"] <= STOPPED_PATCH_MAX_BYTES
+            and isinstance(entry.get("patch_sha256"), str)
+            and isinstance(entry.get("agent_id"), str)
+            and type(entry.get("files_changed_count")) is int
+            and entry["files_changed_count"] >= 0
+        }
+        if not isinstance(entries, list) or len(valid) != len(entries):
+            raise ArtifactError(
+                f"run {artifact.run_id} has a damaged record of unfinished work"
+            )
+        return valid
+
+    @_artifact_access
+    def stopped_indexes(self, run_id: str) -> list[int]:
+        """Which attempts of a run left an unfinished diff (``stopped_patch``)."""
+        return sorted(self._stopped_entries(self._load_pinned(run_id)))
+
+    @_artifact_access
+    def stopped_patch(self, run_id: str, index: int) -> bytes:
+        """Read one unfinished diff, verified against its recorded size and digest."""
+        artifact = self._load_pinned(run_id)
+        entries = self._stopped_entries(artifact)
+        if index not in entries:
+            kept = ", ".join(map(str, sorted(entries))) or "none"
+            raise ArtifactError(
+                f"run {run_id} kept no unfinished work {index} (kept: {kept})"
+            )
+        entry = entries[index]
+        data = self._io.read(
+            artifact.path / stopped_patch_name(index), entry["patch_bytes"] + 1
+        )
+        if len(data) != entry["patch_bytes"] or _digest(data) != entry["patch_sha256"]:
+            raise ArtifactError(f"unfinished work {index} of run {run_id} was changed")
         return data
 
     @_artifact_access

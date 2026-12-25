@@ -24,6 +24,21 @@ bytes (`fix`) nor refuse them (`error`); working-tree conversions such as
 `core.autocrlf` still apply, as to any checkout of that repository. Existing
 CAS, lock ordering, rollback and manual-recovery semantics remain in force.
 
+A failed run may also hold `stopped-<n>.patch`: the unfinished diff of attempt `n`,
+which a timeout or turn limit cut short. It is never the run's result. `winner.patch`
+stays empty, the state stays `failed`, and apply and continue refuse the run as before.
+`keep_stopped` writes the file and its manifest entry (`stopped_work`: index, agent,
+digest, size, file count) under one non-blocking apply lock, and only for a `failed`
+run; `stopped_patch` derives the file name from the index and checks size and digest.
+Listings do not read the key, so a damaged entry cannot hide a run. The Supervisor
+captures after the failed run is saved, from worktrees the strategy noted
+(`WorktreePool.note_stopped`; route, compete and pipeline only). When a diff cannot be
+kept (capture error, a nested Git repository, over 32 MiB, no time left, busy lock, run pruned meanwhile) it
+retains the workspace instead. Either outcome is appended to the returned error text,
+which `run`, `continue` and a monitored run show and a board item stores as its
+blocked reason; the stored
+`result.json` keeps the original error.
+
 The configured state root and its ancestors are trusted. This boundary prevents
 path traversal and symlink redirection; it is not a sandbox against an actor
 with the same OS credentials who can mutate files or relocate open directories.
