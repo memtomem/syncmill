@@ -180,7 +180,8 @@ All notable changes to SyncMill are documented here.
   With `control_plan_enabled = true`, Toolgraph refuses the whole control plan
   for one such key, so in strict mode with `unavailable_policy = "warn"` the run
   started without a verdict on any tool. The error gives the positions of the
-  refused entries, not their values.
+  refused entries, not their values, on the command line and when the TUI or the
+  dashboard reloads the configuration.
 
   **Upgrading:** a configuration that holds such a key no longer loads, in any
   mode, also with `enabled = false`. Every such key has to change or leave the
