@@ -6,6 +6,7 @@ that into an empty directory with exit code 0. Real Git throughout.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -108,8 +109,12 @@ def test_a_session_checkpoint_is_refused(monkeypatch, git_repo, tmp_path):
         store.checkpoint(session["session_id"])
     assert str(worktree) in str(exc.value)
     assert store.load(session["session_id"])["checkpoints"] == []
-    # Its advice works: without .git the files are ordinary ones.
-    subprocess.run(["rm", "-rf", str(worktree / "nested" / ".git")], check=True)
+    # Both ways out it names work: moved away, or without .git an ordinary directory.
+    assert "Move it out of" in str(exc.value)
+    (worktree / "nested").rename(tmp_path / "moved")
+    assert store.checkpoint(session["session_id"])
+    (tmp_path / "moved").rename(worktree / "nested")
+    shutil.rmtree(worktree / "nested" / ".git")
     assert store.checkpoint(session["session_id"])
 
 

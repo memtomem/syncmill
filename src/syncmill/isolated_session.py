@@ -113,7 +113,7 @@ def _strict_checkpoint_patch(
         raise IsolatedSessionError(f"isolated worktree Git binding is invalid: {exc}") from exc
     if patch_adds_gitlink(changes.patch.encode("utf-8", errors="surrogateescape")):
         raise IsolatedSessionError(
-            f"{NESTED_REPOSITORY}. Copy it out of {workdir}, or remove its .git "
+            f"{NESTED_REPOSITORY}. Move it out of {workdir}, or remove its .git "
             "directory, then checkpoint again"
         )
     return list(changes.files), changes.patch
