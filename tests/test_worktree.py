@@ -468,6 +468,48 @@ def test_sweep_never_reclaims_a_retained_recovery_workspace(tmp_path, git_repo):
     assert snapshot.run_root.exists()
 
 
+def _no_marker(monkeypatch):
+    """A disk too full for the recovery marker; every other write works."""
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == W._RECOVERY_MARKER:
+            raise OSError(28, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+
+
+def test_a_retained_workspace_without_its_marker_is_announced_as_unsafe(
+    tmp_path, git_repo, caplog, monkeypatch
+):
+    root = tmp_path / "workspaces"
+    snapshot = W.capture_repository_snapshot(git_repo, "run-full", root, sweepable=True)
+    pool = WorktreePool(git_repo, "abcdef12", snapshot=snapshot)
+    _no_marker(monkeypatch)
+    pool.retain()
+    with caplog.at_level("WARNING", logger="syncmill.worktree"):
+        pool.cleanup_all()
+    assert f"{snapshot.run_root}. {W.COPY_NOW}" in caplog.text
+    # It is true: once the owner is gone, a sweep takes the workspace.
+    (snapshot.run_root / W._RUN_SENTINEL).write_text(f"{_DEAD_PID}\n")
+    assert sweep_orphaned_workspaces(root) == 1
+
+
+def test_a_room_workspace_without_the_marker_is_not_called_unsafe(
+    tmp_path, git_repo, monkeypatch
+):
+    root = tmp_path / "workspaces"
+    snapshot = W.capture_repository_snapshot(git_repo, "room-full", root)
+    pool = WorktreePool(git_repo, "abcdef12", snapshot=snapshot)
+    _no_marker(monkeypatch)
+    pool.retain()
+    assert not pool.retention_recorded
+    assert pool.retention_warning == ""
+    assert sweep_orphaned_workspaces(root, older_than=-1) == 0
+    assert snapshot.run_root.exists()
+
+
 def test_a_workspace_kept_on_purpose_is_retained_without_a_recovery_notice(
     tmp_path, git_repo, caplog
 ):

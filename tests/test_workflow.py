@@ -23,6 +23,7 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from conftest import FakeRegistry, ready_job
+import syncmill.worktree as worktree_module
 from syncmill.artifacts import ArtifactError, workflow_approved
 from syncmill.cli import cli
 from syncmill.config import SyncmillConfig
@@ -3182,6 +3183,97 @@ def test_a_failed_patch_capture_keeps_the_node_workspace(
     workspaces = tmp_path / "workspaces"
     retained = list(workspaces.rglob(".syncmill-recovery"))
     assert retained, sorted(p.name for p in workspaces.rglob("*"))[:20]
+
+
+def _node_capture_raises(monkeypatch, config):
+    def boom(path, base=None, *, git_dir):
+        raise worktree_module.PatchCaptureError("git said: " + "x" * 2000)
+
+    monkeypatch.setattr("syncmill.strategies.base.capture_changes", boom)
+
+
+def _final_node_has_files_but_no_patch(monkeypatch, config):
+    def collect(result, worktree):
+        result.files_changed, result.patch = ["implemented.txt"], None
+
+    monkeypatch.setattr("syncmill.workflow._collect_files_changed", collect)
+
+
+def _too_many_files(monkeypatch, config):
+    def collect(result, worktree):
+        result.files_changed, result.patch = ["a", "b"], "diff"
+
+    monkeypatch.setattr("syncmill.workflow._collect_files_changed", collect)
+    config.workflow.max_changed_files = 1
+
+
+@pytest.mark.parametrize(
+    "breakage",
+    [_node_capture_raises, _final_node_has_files_but_no_patch, _too_many_files],
+)
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_workflow_error_says_whether_the_kept_workspace_is_safe(
+    git_repo: Path, tmp_path: Path, monkeypatch, breakage, marked
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    breakage(monkeypatch, config)
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == worktree_module._RECOVERY_MARKER and not marked:
+            raise OSError(28, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    with pytest.raises(WorkflowError) as caught:
+        coordinator.run(planned.workflow_id)
+
+    workspaces = tmp_path / "workspaces"
+    (workspace,) = workspaces.iterdir()
+    expected = f"retained for recovery at {workspace}"
+    if not marked:
+        expected += f". {worktree_module.COPY_NOW}"
+    assert expected in str(caught.value)
+    assert (worktree_module.COPY_NOW in str(caught.value)) is not marked
+    # What a detached run shows is the manifest's copy, which is cut short.
+    assert expected in coordinator.store.load(planned.workflow_id).manifest["error"]
+    monkeypatch.setattr(worktree_module, "_process_is_alive", lambda pid: False)
+    swept = worktree_module.sweep_orphaned_workspaces(workspaces)
+    assert swept == (0 if marked else 1)
+
+
+@pytest.mark.parametrize("failing", ["mutate", "execution"])
+@pytest.mark.parametrize(
+    "error", [sqlite3.OperationalError("database or disk is full"), OSError(28, "full")]
+)
+def test_a_failed_bookkeeping_write_does_not_hide_the_kept_workspace(
+    git_repo: Path, tmp_path: Path, monkeypatch, failing, error
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    _node_capture_raises(monkeypatch, config)
+    if failing == "mutate":
+        real = coordinator.store.mutate
+
+        def mutate(workflow_id, callback, **kwargs):
+            if callback.__name__ == "recover":
+                raise error
+            return real(workflow_id, callback, **kwargs)
+
+        monkeypatch.setattr(coordinator.store, "mutate", mutate)
+    else:
+        def finalize(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(coordinator, "_finalize_execution", finalize)
+
+    with pytest.raises(WorkflowError, match="retained for recovery at"):
+        coordinator.run(planned.workflow_id)
 
 
 class _CRLFWorkflowAgent(WorkflowAgent):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -92,6 +93,8 @@ from syncmill.worktree import (
     repository_fingerprint,
 )
 
+
+logger = logging.getLogger(__name__)
 
 _SAFE_NODE_ID = re.compile(r"[a-z][a-z0-9_-]{0,62}\Z")
 _SAFE_WORKFLOW_ID = re.compile(r"wf-[a-f0-9]{16}\Z")
@@ -2464,6 +2467,18 @@ def _bounded_text(value: str, maximum_bytes: int) -> str:
     )
 
 
+def _retain_for_recovery(pool: WorktreePool) -> str:
+    """Keep the run's workspace and say where, for the error that ends the run.
+
+    Put it before any Git output: the manifest keeps only the start of an error,
+    and that is all a detached run shows."""
+    pool.retain()
+    return (
+        f"the workspace has been retained for recovery at {pool.recovery_path}"
+        f"{pool.retention_warning}"
+    )
+
+
 class WorkflowCoordinator:
     """Supervisor-owned planning/execution facade for native workflows."""
 
@@ -3183,19 +3198,24 @@ class WorkflowCoordinator:
                 job_id=job_id,
             )
         except BaseException as exc:
-            self._finalize_execution(
-                workflow_id,
-                execution_id,
-                tracer=tracer,
-                run_start=run_start,
-                status="failed",
-                stop_reason=(
-                    "operator_interrupt"
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    else "crash"
-                ),
-                evidence=evidence,
-            )
+            try:
+                self._finalize_execution(
+                    workflow_id,
+                    execution_id,
+                    tracer=tracer,
+                    run_start=run_start,
+                    status="failed",
+                    stop_reason=(
+                        "operator_interrupt"
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit))
+                        else "crash"
+                    ),
+                    evidence=evidence,
+                )
+            except (sqlite3.Error, OSError):
+                # A full disk fails this write too; the error below may be the
+                # only place that names the workspace left behind.
+                logger.warning("could not record the failed execution", exc_info=True)
             raise
 
         if outcome.state == "completed":
@@ -3617,11 +3637,9 @@ class WorkflowCoordinator:
                     try:
                         _collect_files_changed(result, worktree)
                     except PatchCaptureError as exc:
-                        if pool is not None:
-                            pool.retain()
                         raise WorkflowError(
-                            f"could not capture the patch for node {node.id!r}: "
-                            f"{exc}; the workspace has been retained for recovery"
+                            f"could not capture the patch for node {node.id!r} "
+                            f"({_retain_for_recovery(pool)}): {exc}"
                         ) from exc
                     ordinal = attempt_ordinals[node.id]
                     attempt_id = f"wfnode:{node.id}:attempt:{ordinal}"
@@ -3720,13 +3738,11 @@ class WorkflowCoordinator:
                         # path. Kept because the invariant is worth asserting at
                         # the point that finalizes, not only where it captures.
                         if result.patch is None and result.files_changed:
-                            if pool is not None:
-                                pool.retain()
                             raise WorkflowError(
                                 f"could not capture the patch for final node "
                                 f"{node.id!r} despite "
                                 f"{len(result.files_changed)} changed file(s); "
-                                "the workspace has been retained for recovery"
+                                f"{_retain_for_recovery(pool)}"
                             )
                         # The final agent ran with the workflow's closed
                         # environment; the gate runs its code, so by default it
@@ -3793,9 +3809,9 @@ class WorkflowCoordinator:
                         len(result.files_changed)
                         > self.config.workflow.max_changed_files
                     ):
-                        pool.retain()
                         raise WorkflowError(
-                            "node changed-file count exceeds workflow.max_changed_files"
+                            "node changed-file count exceeds "
+                            f"workflow.max_changed_files; {_retain_for_recovery(pool)}"
                         )
                     output_path, patch_path = self.store.save_node_result(
                         workflow_id,
@@ -3870,6 +3886,12 @@ class WorkflowCoordinator:
                 # Ownership moved on while we were failing. The new owner's
                 # state stands; do not let bookkeeping mask the real error.
                 pass
+            except (sqlite3.Error, OSError):
+                # Nor a disk too full to record it.
+                logger.warning(
+                    "could not mark workflow %s recovery-required", workflow_id,
+                    exc_info=True,
+                )
             if isinstance(exc, WorkflowError):
                 raise
             raise WorkflowError(error) from exc

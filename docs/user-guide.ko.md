@@ -741,7 +741,8 @@ Ctrl-C를 누르면 에이전트를 멈추고 종료 코드 1로 끝나며, 내 
 (`syncmill recover --discard`)을 보여 줘요. 직접 지울 때까지 남아 있어요. 이 명령은 저장소 루트의
 설정을 읽어요. 별도의 `syncmill.toml`이 있는 하위 폴더에서 실행했다면 작업 공간을 못 찾을 수 있고,
 그때는 아무것도 지우지 않아요. 명령 대신 필요한 것을 지금 복사하라는 안내가 나오면, 보존 표시를
-남기지 못한 것이라 다음 실행이 지울 수 있어요.
+남기지 못한 것이라 다음 실행이 지울 수 있어요. 결과 저장이나 패치 캡처가 실패해 작업 공간을
+보존했다는 오류도 같은 경우에 `Copy what you need now: a later run may delete it.`로 끝나요.
 
 `apply --detach`, `room round --detach` 같은 분리 백그라운드 worker는 POSIX의
 프로세스·파일 잠금 기능이 필요합니다. 비 POSIX 환경에서는 foreground 실행을 사용하세요.

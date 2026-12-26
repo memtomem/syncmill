@@ -1183,7 +1183,10 @@ class WorktreePool:
         self._stop_keepalive_thread()
         if self._retained:
             if getattr(self, "_retain_notice", True):
-                logger.warning("Retaining recovery workspace at %s", self.recovery_path)
+                logger.warning(
+                    "Retaining recovery workspace at %s%s",
+                    self.recovery_path, self.retention_warning,
+                )
             return 0
         if self._snapshot is not None:
             # Snapshot pools place every worktree, its branch, and the worktree
@@ -1216,10 +1219,28 @@ class WorktreePool:
         """Whether the marker ``retain()`` writes is on disk. Without it the
         sweep deletes the workspace once this process has exited."""
         root = self.recovery_path
-        try:
-            return root is not None and (root / _RECOVERY_MARKER).is_file()
-        except OSError:
-            return False
+        return root is not None and recovery_recorded(root)
+
+    @property
+    def retention_warning(self) -> str:
+        """What to append to a notice that names ``recovery_path``: empty, unless
+        the marker is missing from a workspace the sweep may delete (a room's
+        carries no run sentinel, so the sweep never takes it)."""
+        if self._snapshot is None or not self._snapshot.sweepable:
+            return ""
+        return "" if self.retention_recorded else f". {COPY_NOW}"
+
+
+#: Ends every notice about a workspace whose recovery marker is not on disk.
+COPY_NOW = "Copy what you need now: a later run may delete it."
+
+
+def recovery_recorded(run_root: Path) -> bool:
+    """Whether ``run_root`` carries the marker that exempts it from the sweep."""
+    try:
+        return (run_root / _RECOVERY_MARKER).is_file()
+    except OSError:
+        return False
 
 
 def write_run_sentinel(run_root: Path) -> None:

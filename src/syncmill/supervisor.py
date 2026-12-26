@@ -405,9 +405,8 @@ class Supervisor:
                 note = (
                     f"{attempt.agent_id}'s unfinished work could not be saved as a "
                     f"diff ({exc}); recovery workspace: {pool.recovery_path}"
+                    f"{pool.retention_warning}"
                 )
-                if not pool.retention_recorded:
-                    note += ". Copy what you need now: a later run may delete it."
                 notes.append(note)
                 continue
             if count:
@@ -1000,6 +999,7 @@ class Supervisor:
                     result.error = (
                         f"failed to persist mandatory run artifact: {exc}; "
                         f"recovery workspace: {pool.recovery_path}"
+                        f"{pool.retention_warning}"
                     )
                 else:
                     if result.status == TaskStatus.FAILED:
@@ -1024,7 +1024,10 @@ class Supervisor:
                 except Exception:
                     logger.warning("could not mark patch failure recovery-required", exc_info=True)
             result = _crash_result(task, run_id)
-            result.error = f"{exc}; recovery workspace: {pool.recovery_path}"
+            result.error = (
+                f"{exc}; recovery workspace: {pool.recovery_path}"
+                f"{pool.retention_warning}"
+            )
             return result
         except BaseException as exc:
             if artifact_store is not None:
@@ -1045,9 +1048,10 @@ class Supervisor:
                 except ApplyLockBusy:
                     logger.warning(
                         "apply lock busy; run %s not marked recovery-required "
-                        "(workspace retained — run `syncmill recover %s`)",
+                        "(workspace retained — run `syncmill recover %s`)%s",
                         run_id,
                         run_id,
+                        pool.retention_warning,
                     )
                 except Exception:
                     logger.warning("could not mark run recovery-required", exc_info=True)

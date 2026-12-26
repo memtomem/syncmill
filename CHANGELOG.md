@@ -170,6 +170,13 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- SyncMill now warns when a workspace it kept for recovery is not safe from
+  cleanup (#341). The exemption is a small marker file, so a full disk can stop
+  both the save that failed and the marker; a later run then deletes the
+  workspace. After a failed artifact save or patch capture, or a workflow node
+  that changed too many files, the error now says `Copy what you need now: a
+  later run may delete it.` in that case. These workflow errors also name the
+  workspace's path.
 - A successful run no longer loses its work to the user's Git diff settings
   (#334). With `color.ui = always`, `diff.external`, `diff.noprefix`,
   `diff.context = 0`, a diff driver's `textconv` or `command`, or

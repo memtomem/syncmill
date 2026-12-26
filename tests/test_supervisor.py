@@ -2619,6 +2619,34 @@ def test_crash_marks_recovery_nonblocking_and_degrades_on_busy(
     assert sup.recovery_workspace.exists()
 
 
+def test_a_busy_lock_warning_does_not_call_an_unmarked_workspace_safe(
+    git_repo, tmp_path, monkeypatch, caplog
+):
+    sup = _supervisor(
+        FakeRegistry([FakeAgent("codex")]),
+        FakeMemory(),
+        strategy=_BoomStrategy(),
+        config=_crash_config(git_repo, tmp_path),
+    )
+
+    def busy_mark(self, run_id, reason, **kwargs):
+        raise S.ApplyLockBusy("held elsewhere")
+
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == ".syncmill-recovery":
+            raise OSError(28, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(S.ArtifactStore, "recovery_required", busy_mark)
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="kaboom"):
+        sup.run(Task(prompt="go"))
+    (busy,) = [m for m in caplog.messages if m.startswith("apply lock busy")]
+    assert busy.endswith("Copy what you need now: a later run may delete it.")
+
+
 def test_run_resolves_run_id_via_single_resolver(patched_worktree, monkeypatch):
     # Direct run: no run_id kwarg → the resolver is entered with None (and mints
     # fresh). Lookup-site patch on syncmill.supervisor, where run() resolves.

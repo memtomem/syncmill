@@ -390,7 +390,9 @@ repaired or deleted for you.
 A recovery-retained workspace is exempt from every automatic sweep, so it holds
 disk until you remove it: `recover --list` shows them by name, and
 `recover --discard <workspace>` takes one of those names — not a run id — and is
-the only thing that deletes one. `runs prune` bounds the artifact
+the only thing that deletes one. The exemption is a marker file in the workspace. If
+it could not be written, for example on a full disk, the error says
+`Copy what you need now: a later run may delete it.` `runs prune` bounds the artifact
 store itself, which a finished run also does automatically under
 `[runs] keep_last`.
 
