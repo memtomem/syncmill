@@ -170,6 +170,22 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `candidate_tools` under `[integration.toolgraph]` no longer accepts a key with
+  a colon inside a name, such as `a::x:y` or `a:::b`
+  (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.
+  With `control_plan_enabled = true`, Toolgraph refuses the whole control plan
+  for one such key, so in strict mode with `unavailable_policy = "warn"` the run
+  started without a verdict on any tool. The error gives the positions of the
+  refused entries, not their values.
+
+  **Upgrading:** a configuration that holds such a key no longer loads, also in
+  advisory mode and with `enabled = false`. Give the server another `name:` in
+  Toolgraph's `servers.yaml`; only the server itself can rename a tool. To
+  Toolgraph a renamed tool is a different tool, and no grant or policy moves
+  with it, so review those too. If you cannot rename it, remove the key: that
+  tool is then no longer checked. Strict and control-plan mode need at least one
+  key. With the control plan on, a workflow planned with other tools has to be
+  planned again.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the
   workspace, and the error names its path.

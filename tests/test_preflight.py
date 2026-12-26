@@ -251,6 +251,24 @@ def test_build_request_validates_against_schema():
     assert request["policy_profile"] == "review"
 
 
+@pytest.mark.parametrize(
+    "tool",
+    ["alpha::read", "alpha::x:y", "x:y::read", "alpha:::read", "::read", "alpha::", "read"],
+)
+def test_config_and_request_schema_accept_the_same_candidate_keys(tool):
+    schema = json.loads(REQUEST_SCHEMA.read_text())
+    request = _build_request(_cfg(), run_id="run-1", agent="codex")
+    request["candidate_tools"] = [tool]
+    allowed = jsonschema.Draft202012Validator(schema).is_valid(request)
+    try:
+        _cfg(candidate_tools=[tool])
+    except ValueError:
+        accepted = False
+    else:
+        accepted = True
+    assert accepted == allowed == (tool == "alpha::read")
+
+
 # ── P3.1 strict enforcement ─────────────────────────────────────────────────
 
 

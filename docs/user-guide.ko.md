@@ -1658,7 +1658,9 @@ codex = "codex"
 막을지 정해요. strict는 참여 가능한 모든 identity를 검사해요. 기본값은 unknown
 identity/tool과 Toolgraph unavailable은 block, drift는 warn이에요. 세 범주는 각각
 `block`/`warn`으로 바꿀 수 있지만, 깨졌거나 요청과 맞지 않는 artifact는 항상
-block해요. 이 기능은 설정된 ambient MCP surface를 검사할 뿐 개별 tool 호출을
+block해요. `candidate_tools`의 key는 `server::tool` 형식이고 두 이름 안에 다른 콜론이
+있으면 안 돼요. 형식이 틀린 key가 있으면 어떤 mode에서든 설정을 불러오지 못해요.
+이 기능은 설정된 ambient MCP surface를 검사할 뿐 개별 tool 호출을
 중재하지 않으며, `graph_generation`도 freshness timestamp는 아니에요.
 
 `control_plan_enabled = true`를 켜면 identity별 subprocess 호출 대신 본문 없는
@@ -1677,7 +1679,9 @@ edge, validator 존재 여부, timeout, 최대 호출 수와 병렬도, cycle 0�
 바이트를 검사합니다. 실행별 증거는 workflow store에 남고, 최종 applyable artifact는
 동결된 plan digest를 참조합니다.
 
-즉시 되돌리려면 `mode = "advisory"` 또는 `enabled = false`를 사용하세요.
+즉시 되돌리려면 `mode = "advisory"` 또는 `enabled = false`를 사용하세요. 둘 다
+`candidate_tools`의 key 형식 검사를 건너뛰지는 않으므로, 거부된 key가 있으면 먼저
+고치거나 빼세요.
 
 ---
 
