@@ -64,12 +64,14 @@ from syncmill.strategies import Strategy, _make_strategy
 from syncmill.terminal import printable_command
 from syncmill.tracer import build_tracer, flush_trace, run_span
 from syncmill.worktree import (
+    NESTED_REPOSITORY,
     PatchCaptureError,
     StoppedAttempt,
     WorktreePool,
     WorkspaceError,
     capture_changes,
     capture_repository_snapshot,
+    patch_adds_gitlink,
     patch_has_gitlink,
 )
 from syncmill.workflow import (
@@ -936,6 +938,10 @@ class Supervisor:
                     )
 
             result.run_id = run_id
+            if result.status == TaskStatus.COMPLETED and patch_adds_gitlink(
+                (result.patch or "").encode("utf-8", errors="surrogateescape")
+            ):
+                raise PatchCaptureError(NESTED_REPOSITORY)
             # A successful coding result is not disposable telemetry. Persist it
             # before memory sharing and before any worktree is removed.
             if snapshot is not None:
@@ -1023,7 +1029,13 @@ class Supervisor:
                     artifact_store.recovery_required(run_id, str(exc), blocking=False)
                 except Exception:
                     logger.warning("could not mark patch failure recovery-required", exc_info=True)
+            finished = result
             result = _crash_result(task, run_id)
+            if finished is not None:
+                # The agent did finish; what it said helps read the workspace.
+                result.agent_id, result.output = finished.agent_id, finished.output
+                result.duration_seconds = finished.duration_seconds
+                result.usage = finished.usage
             result.error = (
                 f"{exc}; recovery workspace: {pool.recovery_path}"
                 f"{pool.retention_warning}"

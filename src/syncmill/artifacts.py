@@ -42,7 +42,9 @@ from syncmill.worktree import (
     WorkspaceError,
     _run_git,
     capture_repository_snapshot,
+    NESTED_REPOSITORY,
     git_apply_argv,
+    patch_adds_gitlink,
     fingerprint_matches,
     fingerprint_version,
 )
@@ -74,6 +76,12 @@ def stopped_patch_name(index: int) -> str:
     """File name of a kept unfinished diff. Never stored: the writer and the
     reader both derive it from the attempt's index."""
     return f"stopped-{index}.patch"
+
+
+def _refuse_nested_repository(run_id: str, patch: bytes) -> None:
+    """git would apply such a patch as an empty directory and exit 0 (#336)."""
+    if patch_adds_gitlink(patch):
+        raise ArtifactError(f"run {run_id} cannot be applied: {NESTED_REPOSITORY}")
 
 
 def _git_timed_out(proc: subprocess.CompletedProcess) -> bool:
@@ -1321,11 +1329,12 @@ class ArtifactStore:
                 f"unknown or corrupt run: {run_id} (missing source_fingerprint)"
             )
         try:
-            self.patch(run_id)  # digest-verified read
+            patch = self.patch(run_id)  # digest-verified read
         except OSError as exc:
             raise ArtifactError(
                 f"unknown or corrupt run: {run_id} (missing patch)"
             ) from exc
+        _refuse_nested_repository(run_id, patch)
         return artifact
 
     @_artifact_access
@@ -1489,6 +1498,7 @@ class ArtifactStore:
                 "working tree changed since the run; review the diff and rerun"
             )
         patch_data = self.patch(run_id)
+        _refuse_nested_repository(run_id, patch_data)
         check_apply = _run_patch_git(
             patch_data,
             git_apply_argv("--check"),

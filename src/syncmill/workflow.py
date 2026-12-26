@@ -81,7 +81,9 @@ from syncmill.tracer import (
     run_span,
 )
 from syncmill.worktree import (
+    NESTED_REPOSITORY,
     PatchCaptureError,
+    patch_adds_gitlink,
     RepositorySnapshot,
     Worktree,
     WorktreePool,
@@ -3823,6 +3825,19 @@ class WorkflowCoordinator:
                                 )
                     if result.status == TaskStatus.COMPLETED:
                         causal_ids[node.id] = last_attempt_ids[node.id]
+                    if (
+                        node.id == record.spec.final_node
+                        and result.status == TaskStatus.COMPLETED
+                        and patch_adds_gitlink(
+                            (result.patch or "").encode(
+                                "utf-8", errors="surrogateescape"
+                            )
+                        )
+                    ):
+                        raise WorkflowError(
+                            f"final node {node.id!r}: {NESTED_REPOSITORY}; "
+                            f"{_retain_for_recovery(pool)}"
+                        )
                     if (
                         len(result.files_changed)
                         > self.config.workflow.max_changed_files
