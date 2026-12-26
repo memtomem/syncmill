@@ -1922,7 +1922,9 @@ codex = "codex"
 enforces them. Strict checks every participating mapped identity. Unknown
 identity/tool and unavailable Toolgraph block by default, while drift warns;
 each category can be changed to `block` or `warn`. Invalid or request-mismatched
-evidence always blocks. This checks the configured ambient MCP surface, not
+evidence always blocks. Each `candidate_tools` key is `server::tool` with no other
+colon in either name; any other key stops the configuration from loading, in every
+mode. This checks the configured ambient MCP surface, not
 individual tool calls, and `graph_generation` is not a freshness timestamp.
 
 `control_plan_enabled = true` replaces the legacy per-identity subprocess fan-out
@@ -1942,7 +1944,8 @@ current settings—are checked for every run/resume. Per-execution evidence is k
 in the workflow store and the final applyable artifact references the frozen plan
 digest.
 
-Set `mode = "advisory"` or `enabled = false` to roll back immediately.
+Set `mode = "advisory"` or `enabled = false` to roll back immediately. Neither one
+skips the check of the `candidate_tools` keys.
 
 ---
 
