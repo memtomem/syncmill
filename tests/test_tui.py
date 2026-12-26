@@ -34,6 +34,23 @@ def drive(coro):
     return asyncio.run(coro)
 
 
+async def _drain(pilot) -> None:
+    """Let queued messages reach their handlers, also on a loaded machine.
+
+    ``pilot.pause()`` returns once the CPU looks idle, which a process short of
+    CPU time does too (#357). ``pause(0)`` delivers at least the messages queued
+    when it starts, so repeating it follows a chain of them."""
+    for _ in range(10):
+        await pilot.pause(0)
+
+
+async def _settle(app, pilot) -> None:
+    """Wait for a worker that a queued message may still have to start."""
+    await _drain(pilot)
+    await app.workers.wait_for_complete()
+    await _drain(pilot)
+
+
 def test_log_tail_is_bounded_across_rotated_segments(tmp_path):
     (tmp_path / "console.log.1").write_bytes(b"a" * 20)
     (tmp_path / "console.log").write_bytes(b"b" * 20)
@@ -483,8 +500,7 @@ def test_runs_recover_key_reconciles_via_a_detached_cli(tmp_path, monkeypatch):
             await pilot.pause()
             assert app.query_one("#tabs").active == "runs-tab"
             await pilot.press("R")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             # The reconcile ran the recover subcommand out of process...
             assert "recover" in captured["argv"]
             assert "--repo" in captured["argv"]
@@ -966,8 +982,7 @@ def test_runs_view_toggle_lists_artifacts_and_diff_switch(tmp_path, git_repo):
             assert app.query_one("#tabs").active == "runs-tab"
             assert app._runs_pane() == "operations-pane"
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._runs_pane() == "artifacts-pane"
             assert app.focused is not None and app.focused.id == "artifact-list"
             assert "g apply" in app.action_bar_text
@@ -982,8 +997,7 @@ def test_runs_view_toggle_lists_artifacts_and_diff_switch(tmp_path, git_repo):
             await pilot.pause()
             assert "Run: run-artifact-1" in app.artifact_detail_text
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._runs_pane() == "operations-pane"
             assert app.focused is not None and app.focused.id == "job-list"
 
@@ -999,8 +1013,7 @@ def test_artifact_apply_launches_a_detached_job(tmp_path, git_repo, monkeypatch)
             await pilot.pause()
             app._jobs = jobs
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             captured: dict = {}
             monkeypatch.setattr(
                 app, "push_screen", lambda screen, callback: captured.update(cb=callback)
@@ -1029,8 +1042,7 @@ def test_artifact_apply_guards_room_bound_and_non_pending(
         async with app.run_test() as pilot:
             await pilot.pause()
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             notices: list[str] = []
             pushed: list = []
             monkeypatch.setattr(
@@ -1055,18 +1067,17 @@ def test_artifact_discard_runs_off_the_event_loop(tmp_path, git_repo, monkeypatc
         app = _artifact_pane_app(tmp_path, git_repo)
         _seed_artifact(app._artifacts, git_repo, "run-artifact-3")
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             captured: dict = {}
             monkeypatch.setattr(
                 app, "push_screen", lambda screen, callback: captured.update(cb=callback)
             )
             app._confirm_artifact_discard()
             captured["cb"](True)
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)  # the discard
+            await _settle(app, pilot)  # the listing it asks for
             manifest = app._artifacts.load("run-artifact-3").manifest
             assert manifest["state"] == "discarded"
             assert "State: discarded" in app.artifact_detail_text
@@ -1090,16 +1101,16 @@ def test_checkpoint_lands_on_artifacts_with_the_run_selected(tmp_path, git_repo)
         app = _artifact_pane_app(tmp_path, git_repo)
         _seed_artifact(app._artifacts, git_repo, "run-checkpoint")
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._session_store = _FakeSessionStore("run-checkpoint")
             await pilot.press("6")
-            await pilot.pause()
+            await _drain(pilot)
             app._selected_session_id = "sess-1"
             app.action_checkpoint()
             # checkpoint now runs in a thread worker (flock + git diff must
             # never block the event loop); wait for it before asserting.
             await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _drain(pilot)
             assert app.query_one("#tabs").active == "runs-tab"
             assert app._runs_pane() == "artifacts-pane"
             assert app._selected_run_id == "run-checkpoint"
@@ -1129,10 +1140,10 @@ def test_checkpoint_refuses_a_second_press_while_one_is_running(tmp_path, git_re
                 return "run-checkpoint"
 
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._session_store = _SlowStore()
             await pilot.press("6")
-            await pilot.pause()
+            await _drain(pilot)
             app._selected_session_id = "sess-1"
             app.action_checkpoint()
             app.action_checkpoint()  # mid-flight — refused, never a second call
@@ -1144,7 +1155,7 @@ def test_checkpoint_refuses_a_second_press_while_one_is_running(tmp_path, git_re
             app._apply_session_close(True)
             release.set()
             await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _drain(pilot)
             assert calls == ["sess-1"]
             # cleared on the EVENT LOOP (in _after_checkpoint), never in the
             # worker thread — a queued keypress in the done-but-not-yet-
@@ -1353,14 +1364,14 @@ def test_failed_candidate_defaults_to_output_view(tmp_path, git_repo, monkeypatc
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=_FakeCandidateRoomStore())
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             options = app.query_one("#candidate-list", OptionList)
             options.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_candidate_id == "cand-bad"
             assert "[Output]" in app.candidate_detail_text
             # The failure is shown before the provider output.
@@ -1547,8 +1558,7 @@ def test_artifact_views_never_parse_markup(tmp_path, git_repo):
         async with app.run_test() as pilot:
             await pilot.pause()
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert "[/oops]" in app.artifact_detail_text
             await pilot.press("d")
             await pilot.pause()
@@ -1588,15 +1598,13 @@ def test_force_stop_is_scoped_to_the_operations_pane(tmp_path, git_repo, monkeyp
                 lambda job_id, action: controlled.append((job_id, action)),
             )
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             await pilot.press("K")
             await pilot.pause()
             assert controlled == []
             assert not isinstance(app.screen, CollaborationConfirmModal)
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             await pilot.press("K")
             await pilot.pause()
             assert isinstance(app.screen, CollaborationConfirmModal)
@@ -1863,8 +1871,7 @@ def test_artifact_diff_marks_binary_content_beyond_the_display_cap(
         async with app.run_test() as pilot:
             await pilot.pause()
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             await pilot.press("d")
             await pilot.pause()
             assert "[contains binary patch content]" in app.artifact_detail_text
@@ -1994,23 +2001,23 @@ def test_board_cursor_and_scroll_survive_polling(tmp_path):
             initial_tab="board",
         )
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             table = app.query_one("#board-table", DataTable)
             assert table.row_count == 3
             table.move_cursor(row=1)
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_item_id == second.id
             app._poll()
-            await pilot.pause()
+            await _drain(pilot)
             app._poll()
-            await pilot.pause()
+            await _drain(pilot)
             # Unchanged content: the cursor stays where the user put it.
             assert table.cursor_coordinate.row == 1
             assert app._selected_item_id == second.id
             # A content change rebuilds and restores the cursor by item id.
             board.transition(first.id, "blocked", actor="human", note="wait")
             app._poll()
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_item_id == second.id
             row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
             assert str(row_key.value) == second.id
@@ -2040,24 +2047,24 @@ def test_open_confirm_modal_survives_polling_and_keeps_the_captured_spec(
         app = _room_apply_app(tmp_path, git_repo)
         jobs = _FakeJobs()
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=_PollableApplyStore())
             app._jobs = jobs
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             app._confirm_room_apply()
-            await pilot.pause()
+            await _drain(pilot)
             assert isinstance(app.screen, CollaborationConfirmModal)
             app.screen.query_one("#confirmed", Checkbox).value = True
             # Polling continues beneath an open modal and must not disturb it.
             for _ in range(3):
                 app._poll()
-                await pilot.pause()
+                await _drain(pilot)
             assert isinstance(app.screen, CollaborationConfirmModal)
             assert app.screen.query_one("#confirmed", Checkbox).value is True
             app.screen.query_one("#apply", Button).press()
-            await pilot.pause()
+            await _drain(pilot)
             spec, _resolved = jobs.launched[0]
             assert spec.room_id == "room-a"
             assert spec.expected_candidate_id == "cand-ok"
@@ -2658,16 +2665,16 @@ def test_room_navigation_failure_keeps_selection_and_restores_highlight(
         app = _room_apply_app(tmp_path, git_repo)
         store = _TwoRoomStore()
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=store)
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_room_id == "room-a"
             assert app._selected_candidate_id == "cand-ok"
             options = app.query_one("#room-list", OptionList)
             options.highlighted = 1  # the user moves to room-b; its stage fails
-            await pilot.pause()
+            await _drain(pilot)
             assert "DEGRADED" in str(app.query_one("#room-status").render())
             # Actions still target what is on screen.
             assert app._selected_room_id == "room-a"
@@ -2690,16 +2697,16 @@ def test_candidate_navigation_failure_keeps_selection_and_restores_highlight(
         app = _room_apply_app(tmp_path, git_repo)
         store = _BrokenBadCandidateStore()
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=store)
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_candidate_id == "cand-ok"
             options = app.query_one("#candidate-list", OptionList)
             # cand-bad is state=failed → opens on Output, whose read fails.
             options.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert "DEGRADED" in str(app.query_one("#room-status").render())
             assert app._selected_candidate_id == "cand-ok"
             assert options.highlighted == 0
@@ -2733,16 +2740,16 @@ def test_session_navigation_failure_keeps_selection_and_restores_highlight(
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             store = _TwoSessionStore()
             app._session_store = store
             app._refresh_sessions()
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_session_id == "sess-1"
             options = app.query_one("#session-list", OptionList)
             store.fail_next_list = True  # the navigation's own read fails
             options.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert "DEGRADED" in str(app.query_one("#session-status").render())
             assert app._selected_session_id == "sess-1"
             assert options.highlighted == 0
@@ -2802,15 +2809,15 @@ def test_room_switch_to_empty_room_resets_candidate_view(
         app = _room_apply_app(tmp_path, git_repo)
         store = _EmptyRoomBStore()
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=store)
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             assert app._candidate_view == "diff"  # room-a rendered a diff
             options = app.query_one("#room-list", OptionList)
             options.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_room_id == "room-b"
             assert "(no candidates yet)" in str(
                 app.query_one("#candidate-detail").render()
@@ -3053,16 +3060,6 @@ def test_candidate_detail_recovers_after_store_rebind(
             assert "[Diff]" in str(app.query_one("#candidate-detail").render())
 
     drive(scenario())
-
-
-async def _drain(pilot) -> None:
-    """Let queued messages reach their handlers, also on a loaded machine.
-
-    ``pilot.pause()`` returns once the CPU looks idle, which a process short of
-    CPU time does too (#357). ``pause(0)`` delivers at least the messages queued
-    when it starts, so repeating it follows a chain of them."""
-    for _ in range(10):
-        await pilot.pause(0)
 
 
 def test_job_rebuild_highlight_event_does_not_reread_the_store(tmp_path):
@@ -3423,8 +3420,7 @@ def test_room_round_reads_lesson_history_per_lineage_before_confirmation(
             monkeypatch.setattr(app, "_refresh_rooms", lambda: None)
             staged["cb"]({"prompt": "go", "lineage": "continue-own",
                           "base_candidate": None, "lessons": []})
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert [m for m, _ in notes] == ["room worker started (pid 4242)"]
 
     drive(scenario())
@@ -3590,8 +3586,7 @@ def test_artifacts_pane_reports_unreadable_entries_and_keeps_selection(
         async with app.run_test() as pilot:
             await pilot.pause()
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._selected_run_id == "run-newer"  # newest first
             await pilot.press("down")
             await pilot.pause()
@@ -3600,8 +3595,7 @@ def test_artifacts_pane_reports_unreadable_entries_and_keeps_selection(
 
             _corrupt_artifact_dir(app._artifacts, "zz-corrupt")
             await pilot.press("r")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._static_texts["#artifact-status"] == (
                 "artifacts:2 | DEGRADED: 1 unreadable"
             )
@@ -3614,8 +3608,7 @@ def test_artifacts_pane_reports_unreadable_entries_and_keeps_selection(
             shutil.rmtree(app._artifacts.root / "zz-corrupt")  # repaired by hand
             _seed_artifact(app._artifacts, git_repo, "run-repaired")
             await pilot.press("r")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._static_texts["#artifact-status"] == "artifacts:3"
             assert app._selected_run_id == "run-older"
             assert options.get_option_at_index(options.highlighted).id == "run-older"
@@ -3631,8 +3624,7 @@ def test_artifacts_pane_all_corrupt_is_not_a_healthy_empty_store(tmp_path, git_r
         async with app.run_test() as pilot:
             await pilot.pause()
             await pilot.press("v")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert app._static_texts["#artifact-status"] == (
                 "artifacts:0 | DEGRADED: 1 unreadable"
             )
@@ -3664,11 +3656,6 @@ def _count_artifact_reads(monkeypatch):
 
     monkeypatch.setattr(ArtifactIO, "read_if_changed", counting)
     return reads
-
-
-async def _settle(app, pilot):
-    await app.workers.wait_for_complete()
-    await pilot.pause()
 
 
 def test_unchanged_artifact_refresh_reads_only_the_selected_detail(
@@ -4280,7 +4267,7 @@ def test_room_change_hint_and_a_candidate_missing_from_the_snapshot(
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             store = _FakeCandidateRoomStore()
             app._rooms = _FakeRooms(store=store)
             monkeypatch.setattr(app, "_reload_config", lambda: True)
@@ -4291,7 +4278,7 @@ def test_room_change_hint_and_a_candidate_missing_from_the_snapshot(
                 lambda *a: (_comparison([_candidate_row(candidate_id="cand-ok")]), 1, frozenset({"cand-ok"}), 0),
             )
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             await pilot.press("m")
             await _settle(app, pilot)
             text = app.candidate_detail_text
@@ -4300,7 +4287,7 @@ def test_room_change_hint_and_a_candidate_missing_from_the_snapshot(
             assert "[Details]" in text
             options = app.query_one("#candidate-list", OptionList)
             options.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_candidate_id == "cand-bad"
             assert "not in the evidence snapshot" in app.candidate_detail_text
             assert "[Details]" not in app.candidate_detail_text
@@ -4611,26 +4598,26 @@ def test_a_build_finishing_after_the_user_left_its_room_does_not_replace_the_slo
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=_TwoRoomEvidenceStore())
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_room_id == "room-a"
             await pilot.press("m")
             await _settle(app, pilot)
             assert "built-for-room-a" in app.candidate_detail_text
             rooms = app.query_one("#room-list", OptionList)
             rooms.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_room_id == "room-b"
             await pilot.press("c")
-            await pilot.pause()
+            await _drain(pilot)
             assert started.wait(5)
             rooms.highlighted = 0
-            await pilot.pause()
+            await _drain(pilot)
             await pilot.press("m")  # the slot still holds room-a: no rebuild
-            await pilot.pause()
+            await _drain(pilot)
             gate.set()
             await _settle(app, pilot)
             assert app._selected_room_id == "room-a"
@@ -4818,19 +4805,19 @@ def test_a_room_change_discards_the_snapshot(tmp_path, git_repo, monkeypatch):
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             app._rooms = _FakeRooms(store=_TwoRoomEvidenceStore())
             monkeypatch.setattr(app, "_reload_config", lambda: True)
             await pilot.press("7")
-            await pilot.pause()
+            await _drain(pilot)
             await pilot.press("c")
             await _settle(app, pilot)
             assert app._evidence["room_id"] == "room-a"
             rooms = app.query_one("#room-list", OptionList)
             rooms.highlighted = 1
-            await pilot.pause()
+            await _drain(pilot)
             rooms.highlighted = 0
-            await pilot.pause()
+            await _drain(pilot)
             assert app._selected_room_id == "room-a"
             assert app._evidence is None  # A -> B -> A: the old snapshot is gone
             await pilot.press("c")
@@ -5124,9 +5111,9 @@ async def _open_select_modal(app, pilot, monkeypatch, store):
     app._rooms = _FakeRooms(store=store)
     monkeypatch.setattr(app, "_reload_config", lambda: True)
     await pilot.press("7")
-    await pilot.pause()
+    await _drain(pilot)
     app._confirm_candidate_selection()
-    await pilot.pause()
+    await _drain(pilot)
 
 
 def test_select_modal_captures_the_row_digest_and_rationale(
@@ -5143,7 +5130,7 @@ def test_select_modal_captures_the_row_digest_and_rationale(
     async def scenario():
         app = _room_apply_app(tmp_path, git_repo)
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             await _open_select_modal(app, pilot, monkeypatch, _SelectableRoomStore())
             assert isinstance(app.screen, CandidateSelectModal)
             app.screen.query_one("#selection-rationale", TextArea).text = "smaller diff"
@@ -5450,8 +5437,7 @@ def test_room_round_launch_record_failure_notifies_once_that_the_worker_started(
                 {"prompt": "go", "lineage": "continue-own", "base_candidate": None},
                 "room-a", _ROUND_STORE,
             )
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle(app, pilot)
             assert [m for m, _ in notes] == [
                 "room worker started (pid 4242), but recording its launch failed: "
                 "database is locked"
