@@ -269,7 +269,9 @@ agent made in the checkout get no ref (the branch is deleted and starts again at
 process still writing during the copy is not detected, and an embedded linked worktree or a
 submodule whose objects live outside the checkout is copied as files only. The copies go when the
 room's workspaces are cleaned up (`fresh`, `branch-from`, apply, close, prune); there is no cap and
-no eviction.
+no eviction. `RoomCoordinator.kept_checkouts` lists them for `room show` and for the notice a
+foreground round prints, only under run roots that pass the check a cleanup makes before it deletes
+(`_validated_run_root`); `room show` reports a failed check as `kept_checkouts_error`.
 
 Two parts of the first implementation were removed after review found new cases in each twice.
 It stored the checkout's `.git` in the copy under another name, chosen by comparing names, and it

@@ -444,8 +444,10 @@ uv run --project "$SYNCMILL_SRC" syncmill run "실패하는 테스트를 고쳐 
 게이트가 쓴 내용은 후보의 패치에 들어가지 않으니, 검사 모드를 쓰세요(`ruff format`이
 아니라 `ruff format --check`). Room에서는 게이트가 worktree를 바꾸면 그 멤버의 checkout을
 패치로 다시 만듭니다. 그러면 설치된 의존성 같은 무시된 파일은 checkout에 더 이상 없어요.
-다시 만들기 전에 예전 작업 파일을 먼저 복사하고(checkout이 크면 그만큼 시간과 디스크가
-듭니다), 명령이 그 위치를 출력합니다(`room show`의 `kept_checkouts`에도 나옵니다).
+다시 만들기 전에 예전 작업 파일을 먼저 복사합니다(checkout이 크면 그만큼 시간과 디스크가
+듭니다). 포그라운드 명령은 그 위치를 출력하고, 분리(detached) 라운드는 출력하지 않습니다.
+`room show`의 `kept_checkouts`에 복사본이 나오며, 목록을 만들 수 없을 때는 그 이유가
+`kept_checkouts_error`로 나옵니다.
 스테이징만 해 둔 내용, 에이전트가 checkout에서 만든 커밋, 소켓·fifo·장치 파일은 복사본에
 들어가지 않습니다. 복사본은 방의 작업 공간이 정리될 때까지 남습니다: `fresh`나 `branch-from`
 라운드, `room apply`, `room close`, `room prune`. 다시 만들기를 피하려면 게이트 출력을

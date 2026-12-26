@@ -188,8 +188,10 @@ All notable changes to SyncMill are documented here.
   (#338): before a repair whose checkout differs from the candidate, and after
   a gate that changed the worktree. The old files are copied first to `kept/`
   under the room's workspace, ignored files and embedded Git repositories
-  included, and the command prints the path; `room show` lists them as
-  `kept_checkouts`. The copy takes time and disk in proportion to the checkout.
+  included. A foreground command prints the path; a detached round does not.
+  `room show` lists the copies as `kept_checkouts`, or says why it cannot as
+  `kept_checkouts_error` when the room's recorded workspace paths do not pass
+  its checks. The copy takes time and disk in proportion to the checkout.
   It holds working files, not what was only staged or the commits an agent
   made there, and is removed when the
   room's workspaces are cleaned up: a `fresh` or `branch-from` round,

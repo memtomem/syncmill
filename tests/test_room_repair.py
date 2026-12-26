@@ -1313,6 +1313,23 @@ def test_the_preview_says_when_the_provider_starts_cold(cli_room):
     assert "starts without the earlier conversation" in res.output
 
 
+def test_room_repair_says_where_the_checkout_it_rebuilt_was_copied(cli_room):
+    workspace = next(
+        value
+        for value in cli_room.coordinator.store.list_workspaces(cli_room.room_id)
+        if value["member_id"] == "claude"
+    )
+    (Path(workspace["path"]) / "debris.txt").write_text("debris\n", encoding="utf-8")
+    token = _token(_invoke(cli_room.parent["id"], "--prompt", "fix it", "--preview").output)
+
+    res = _invoke(cli_room.parent["id"], "--prompt", "fix it", "--confirm", token)
+
+    assert res.exit_code == 0, res.output
+    (kept,) = (Path(workspace["run_root"]) / "kept").iterdir()
+    assert (kept / "debris.txt").read_text() == "debris\n"
+    assert f"The copy is in {kept}" in res.stderr
+
+
 def test_confirm_runs_exactly_what_the_preview_showed(cli_room):
     token = _token(_invoke(cli_room.parent["id"], "--prompt", "fix it", "--preview").output)
     res = _invoke(cli_room.parent["id"], "--prompt", "fix it", "--confirm", token)

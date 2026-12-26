@@ -3182,8 +3182,8 @@ def _kept_checkouts_reported(coordinator: RoomCoordinator, room_id: str) -> Iter
     def kept() -> list[str]:
         try:
             return coordinator.kept_checkouts(room_id)
-        except Exception:  # a hint must not replace the round's own outcome
-            return []
+        except (RoomError, OSError, sqlite3.Error):
+            return []  # a hint must not replace the round's own outcome
 
     before = set(kept())
     try:
@@ -3198,7 +3198,7 @@ def _kept_checkouts_reported(coordinator: RoomCoordinator, room_id: str) -> Iter
             )
         if new:
             echo(
-                "[syncmill] They stay until the room's workspaces are cleaned up: a "
+                "[syncmill] Copies stay until the room's workspaces are cleaned up: a "
                 "`fresh` or `branch-from` round, `room apply`, `room close` or "
                 "`room prune`.",
                 err=True,

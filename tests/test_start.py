@@ -729,7 +729,8 @@ def room(monkeypatch, calls):
     """A fake coordinator plus recorders for the room commands `start` invokes."""
     state = {"created": [], "rounds": [], "doc": _doc(
         ("CAND-A", "codex", "passed", True), ("CAND-B", "claude", "passed", True),
-    ), "create_error": None, "selected": [], "config": SyncmillConfig()}
+    ), "create_error": None, "selected": [], "config": SyncmillConfig(),
+        "kept": [], "copies_made": []}
 
     class Coordinator:
         store = object()
@@ -741,9 +742,13 @@ def room(monkeypatch, calls):
             state["created"].append((prompt, list(agent_ids)))
             return {"id": "ROOM-1"}
 
+        def kept_checkouts(self, room_id):
+            return list(state["kept"])
+
         def run_round(self, room_id, prompt, lessons=()):
             state["rounds"].append((room_id, prompt))
             state["lessons"] = list(lessons)
+            state["kept"].extend(state["copies_made"])
 
         def resumes_with_lesson_history(self, room_id, **kwargs):
             return False
@@ -827,6 +832,17 @@ def test_compare_without_a_terminal_shows_candidates_and_the_commands(
     assert "Select: syncmill room select ROOM-1 CAND-A" in result.output
     assert "Apply:  syncmill room apply ROOM-1 --verify" in result.output
     assert room["selected"] == calls["room_apply"] == []
+
+
+def test_compare_says_where_a_rebuilt_checkout_was_copied(monkeypatch, project, calls, room):
+    monkeypatch.setenv("SYNCMILL_ROOMS__ENABLED", "true")
+    room["copies_made"] = ["/workspaces/room-ROOM-1-1/kept/codex-abc-1"]
+
+    result = _start(monkeypatch, ["--task", "fix it", "--compare", "--yes"],
+                    ready=_ready("codex", "claude"))
+
+    assert result.exit_code == 0, result.output
+    assert "The copy is in /workspaces/room-ROOM-1-1/kept/codex-abc-1" in result.output
 
 
 def test_compare_at_a_terminal_picks_shows_and_applies(monkeypatch, project, calls, room):

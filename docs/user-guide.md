@@ -440,8 +440,9 @@ reformatted file, stays out of the candidate's patch, so use check modes
 (`ruff format --check`, not `ruff format`). In a Room, a gate that changes the worktree
 causes that member's checkout to be rebuilt from its patch. Ignored files, such as
 installed dependencies, are then no longer in the checkout. The old working files are
-copied first, which takes time and disk for a large checkout, and the command prints where
-(`room show` lists the copies as `kept_checkouts`). The copy does not hold what was only
+copied first, which takes time and disk for a large checkout. A foreground command prints
+where; a detached round does not, and `room show` lists the copies as `kept_checkouts` (or
+says why it cannot, as `kept_checkouts_error`). The copy does not hold what was only
 staged, commits an agent made in the checkout, or sockets, fifos and devices. The copies
 stay until the room's workspaces are cleaned up by a `fresh` or `branch-from` round,
 `room apply`, `room close` or `room prune`. To avoid the rebuild, have the gate write its
