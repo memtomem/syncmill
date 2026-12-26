@@ -1680,9 +1680,7 @@ edge, validator 존재 여부, timeout, 최대 호출 수와 병렬도, cycle 0�
 동결된 plan digest를 참조합니다.
 
 즉시 되돌리려면 `mode = "advisory"` 또는 `enabled = false`를 사용하세요. 둘 다
-`candidate_tools`의 key 형식 검사를 건너뛰지는 않으므로, 거부된 key가 있으면 먼저
-고치거나 빼세요. 남은 key가 없으면 `enabled = false`를 쓰세요.
-`control_plan_enabled = true`는 advisory에서도 key가 하나 이상 있어야 해요.
+`candidate_tools`의 key 형식 검사는 건너뛰지 않아요.
 
 ---
 
