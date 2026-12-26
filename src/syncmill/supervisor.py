@@ -1034,6 +1034,8 @@ class Supervisor:
             if finished is not None:
                 # The agent did finish; what it said helps read the workspace.
                 result.agent_id, result.output = finished.agent_id, finished.output
+                result.duration_seconds = finished.duration_seconds
+                result.usage = finished.usage
             result.error = (
                 f"{exc}; recovery workspace: {pool.recovery_path}"
                 f"{pool.retention_warning}"

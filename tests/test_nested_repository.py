@@ -10,15 +10,18 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 from conftest import FakeAgent, FakeRegistry
 from test_fingerprint_versions import _session_store
 from test_gate_keeps_candidate import _room_config
+from test_run_progress import _agents, repo  # noqa: F401 - `repo` is a fixture
 from test_stopped_work import Writer, run  # noqa: F401 - `run` is a fixture
 from test_v2_workflow import _pending_artifact
 from test_workflow import WorkflowAgent, _config
 
 import syncmill.worktree as W
 from syncmill.artifacts import ArtifactError
+from syncmill.cli import cli
 from syncmill.isolated_session import IsolatedSessionError
 from syncmill.models import TaskStatus
 from syncmill.rooms import RoomCoordinator, RoomError
@@ -73,7 +76,7 @@ def test_a_run_keeps_the_workspace(run, strategy):  # noqa: F811
     (workspace,) = run.workspaces
     assert result.status is TaskStatus.FAILED
     assert result.error == f"{NESTED_REPOSITORY}; recovery workspace: {workspace}"
-    assert result.agent_id == "codex"
+    assert (result.agent_id, result.duration_seconds) == ("codex", 0.01)
     (kept,) = workspace.glob("worktrees/*/nested/x")
     assert kept.read_text() == "work\n"
     assert run.memory.shared == []
@@ -113,9 +116,43 @@ def test_a_session_checkpoint_is_refused(monkeypatch, git_repo, tmp_path):
 def test_apply_refuses_an_artifact_stored_before_the_check(git_repo, tmp_path):
     store, _ = _pending_artifact(tmp_path, git_repo, patch=GITLINK)
     with pytest.raises(ArtifactError, match="nested Git repository"):
+        store.validate_applicable("run-1")  # before a detached worker starts
+    with pytest.raises(ArtifactError, match="nested Git repository"):
         store.apply("run-1", git_repo, repository_fingerprint(git_repo))
     assert not (git_repo / "nested").exists()
     assert store.load("run-1").manifest["state"] == "pending"
+
+
+def test_continue_refuses_an_artifact_stored_before_the_check(
+    monkeypatch, repo, tmp_path  # noqa: F811
+):
+    parent = Nester("claude", ok=True)
+    real = parent.execute
+
+    def with_session(*args, **kwargs):
+        done = real(*args, **kwargs)
+        done.provider_session_id = "session-1"
+        return done
+
+    parent.execute = with_session
+    with monkeypatch.context() as patch:
+        patch.setattr("syncmill.supervisor.patch_adds_gitlink", lambda _: False)
+        _agents(patch, parent)
+        first = CliRunner().invoke(cli, ["run", "p"])
+    assert first.exit_code == 0, first.output
+    (run_id,) = [
+        line.split("run: ")[1] for line in first.stdout.splitlines() if "] run: " in line
+    ]
+    child = FakeAgent("claude")
+    _agents(monkeypatch, child)
+
+    result = CliRunner().invoke(cli, ["continue", run_id, "more"])
+
+    assert result.exit_code == 1
+    assert f"cannot continue run {run_id}: {NESTED_REPOSITORY}" in result.output
+    assert child.calls == []
+    listed = CliRunner().invoke(cli, ["runs", "list"]).output
+    assert [line.split()[1] for line in listed.splitlines() if run_id in line] == ["pending"]
 
 
 def test_a_room_neither_branches_from_nor_applies_it(git_repo, tmp_path):
