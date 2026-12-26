@@ -1940,6 +1940,8 @@ digest.
 
 Set `mode = "advisory"` or `enabled = false` to roll back immediately. Neither one
 skips the check of the `candidate_tools` keys: correct or remove a refused key first.
+If no key is left, use `enabled = false`: `control_plan_enabled = true` needs at least
+one key in advisory mode too.
 
 ---
 

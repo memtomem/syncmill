@@ -182,9 +182,11 @@ All notable changes to SyncMill are documented here.
   advisory mode and with `enabled = false`. Give the server another `name:` in
   Toolgraph's `servers.yaml`; only the server itself can rename a tool. To
   Toolgraph a renamed tool is a different tool, and no grant or policy moves
-  with it, so review those too. If you cannot rename it, remove the key: that
-  tool is then no longer checked. Strict and control-plan mode need at least one
-  key. With the control plan on, a workflow planned with other tools has to be
+  with it, so review those too. A key that contains `:::` can stand for two
+  different tools: first follow the upgrade steps for #325 in Toolgraph's
+  changelog. If you cannot rename a tool, remove its key: that tool is then no
+  longer checked. Strict mode and `control_plan_enabled = true` need at least one
+  key; if none is left, set `enabled = false`. With the control plan on, a workflow planned with other tools has to be
   planned again.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the

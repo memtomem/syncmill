@@ -982,7 +982,10 @@ def test_toolgraph_strict_rejects_hollow_config(toolgraph, report):
 
 @pytest.mark.parametrize(
     "bad_tool",
-    ["--out", "-x", "", "alpha::read extra", "alpha::re\tad", "read", "a::b::c", "::read", "alpha::"],
+    [
+        "--out", "-x", "-alpha::read", "", "alpha::read extra", "alpha::re\tad",
+        "alpha::re\u00a0ad", "alpha::read\n", "read", "a::b::c", "::read", "alpha::",
+    ],
 )
 def test_toolgraph_candidate_tool_shape_is_validated_in_every_mode(bad_tool):
     # ADVISORY mode splices candidate_tools verbatim into the toolgraph argv,

@@ -255,7 +255,7 @@ def test_build_request_validates_against_schema():
     "tool",
     ["alpha::read", "alpha::x:y", "x:y::read", "alpha:::read", "::read", "alpha::", "read"],
 )
-def test_config_and_request_schema_accept_the_same_candidate_keys(tool):
+def test_config_and_request_schema_agree_on_colons_in_a_candidate_key(tool):
     schema = json.loads(REQUEST_SCHEMA.read_text())
     request = _build_request(_cfg(), run_id="run-1", agent="codex")
     request["candidate_tools"] = [tool]
