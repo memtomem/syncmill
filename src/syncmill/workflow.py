@@ -3813,13 +3813,25 @@ class WorkflowCoordinator:
                             "node changed-file count exceeds "
                             f"workflow.max_changed_files; {_retain_for_recovery(pool)}"
                         )
-                    output_path, patch_path = self.store.save_node_result(
-                        workflow_id,
-                        node.id,
-                        result,
-                        lease_id=lease_id,
-                        attempt=marked.manifest["nodes"][node.id]["attempts"],
-                    )
+                    try:
+                        output_path, patch_path = self.store.save_node_result(
+                            workflow_id,
+                            node.id,
+                            result,
+                            lease_id=lease_id,
+                            attempt=marked.manifest["nodes"][node.id]["attempts"],
+                        )
+                    except WorkflowLeaseLost:
+                        # Cancelled or taken over, not a failed write: the
+                        # handler below ends this run and nothing is kept.
+                        raise
+                    except Exception as exc:
+                        # The worktree may now hold the node's only copy.
+                        raise WorkflowError(
+                            f"could not save the result of node {node.id!r} "
+                            f"({_retain_for_recovery(pool)}): "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
 
                     def finish_node(
                         manifest: dict[str, Any],

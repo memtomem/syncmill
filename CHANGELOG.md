@@ -170,6 +170,9 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `syncmill workflow run` no longer deletes a node's work when saving the
+  node's result fails, for example on a full disk (#348). It now keeps the
+  workspace, and the error names its path.
 - SyncMill now warns when a workspace it kept for recovery is not safe from
   cleanup (#341). The exemption is a small marker file, so a full disk can stop
   both the save that failed and the marker; a later run then deletes the

@@ -3207,9 +3207,26 @@ def _too_many_files(monkeypatch, config):
     config.workflow.max_changed_files = 1
 
 
+def _node_save_fails(monkeypatch, config):
+    """A disk that fills up while the final node's bundle is written."""
+    real = workflow_module._atomic_write
+
+    def full_disk(path, *args, **kwargs):
+        if path.name == "winner.patch" and path.parent.parent.name == "final":
+            raise OSError(28, "No space left on device")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(workflow_module, "_atomic_write", full_disk)
+
+
 @pytest.mark.parametrize(
     "breakage",
-    [_node_capture_raises, _final_node_has_files_but_no_patch, _too_many_files],
+    [
+        _node_capture_raises,
+        _final_node_has_files_but_no_patch,
+        _too_many_files,
+        _node_save_fails,
+    ],
 )
 @pytest.mark.parametrize("marked", [True, False])
 def test_a_workflow_error_says_whether_the_kept_workspace_is_safe(
@@ -3243,6 +3260,44 @@ def test_a_workflow_error_says_whether_the_kept_workspace_is_safe(
     monkeypatch.setattr(worktree_module, "_process_is_alive", lambda pid: False)
     swept = worktree_module.sweep_orphaned_workspaces(workspaces)
     assert swept == (0 if marked else 1)
+
+
+def test_a_failed_node_save_keeps_the_nodes_files(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    _node_save_fails(monkeypatch, config)
+
+    with pytest.raises(WorkflowError, match="could not save the result of node 'final'"):
+        coordinator.run(planned.workflow_id)
+
+    kept = (tmp_path / "workspaces").glob("*/worktrees/*/implemented.txt")
+    assert [path.read_text() for path in kept] == ["integrated\n"]
+    assert coordinator.store.load(planned.workflow_id).state == "recovery_required"
+
+
+def test_a_node_save_refused_by_a_lost_lease_keeps_no_workspace(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    refused = []
+
+    def lost(*args, **kwargs):
+        refused.append(1)
+        raise WorkflowLeaseLost("claimed elsewhere")
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", lost)
+    with pytest.raises(WorkflowLeaseLost):
+        coordinator.run(planned.workflow_id)
+
+    assert refused == [1]
+    assert list((tmp_path / "workspaces").iterdir()) == []
 
 
 @pytest.mark.parametrize("failing", ["mutate", "execution"])
