@@ -1623,6 +1623,24 @@ class ArtifactStore:
             restore_pending_before_source_mutation()
             raise ArtifactError("git apply timed out; source verified unchanged")
         if apply_patch.returncode != 0:
+            # The check above passed, so git may have failed halfway through
+            # writing: on a full disk, or in a filter that cannot restore a file,
+            # such as Git LFS without the object. Only the fingerprint can say
+            # the source is untouched. No rollback: a half-applied patch does not
+            # reverse, so anything else stays `applying` for `syncmill recover`.
+            try:
+                source_unchanged = fingerprint_matches(repo_root, source_fingerprint)
+            except Exception:
+                source_unchanged = False
+            if not source_unchanged:
+                raise command_error(
+                    lambda message: ArtifactRecoveryRequired(
+                        message, source_changed=True
+                    ),
+                    "git apply failed and the source could not be verified "
+                    "unchanged; manual recovery is required",
+                    apply_patch.stderr,
+                )
             restore_pending_before_source_mutation()
             raise command_error(ArtifactError, "git apply failed", apply_patch.stderr)
 

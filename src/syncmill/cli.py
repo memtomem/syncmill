@@ -567,8 +567,10 @@ def _run_apply(
     except ArtifactRecoveryRequired as exc:
         # Distinct from an ordinary apply failure: the run needs an operator —
         # point at the reconciler instead of a bare error line.
+        output = getattr(exc, "command_output", "")
         raise _MultilineError(
-            str(exc),
+            str(exc).removesuffix(output).removesuffix("\n"),
+            *(_output_lines(output) if output else ()),
             "To reconcile this apply, run: "
             + printable_command("syncmill", "recover", args=[run_id]),
         ) from exc

@@ -174,6 +174,11 @@ All notable changes to SyncMill are documented here.
   when they reload the configuration (#352). The value could be a password or a
   token. The notification now names the setting and the reason, as the command
   line does. A few settings still quote the value in the reason itself.
+- `syncmill apply` no longer treats the source as untouched when `git apply`
+  fails partway, for example on a Git LFS file whose content is missing or on a
+  full disk (#335). It now checks the source: if it changed, the run needs
+  recovery instead of staying `pending`, and the error names the
+  `syncmill recover` command.
 - `candidate_tools` under `[integration.toolgraph]` no longer accepts a key with
   a colon inside a name, such as `a::x:y` or `a:::b`
   (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.
