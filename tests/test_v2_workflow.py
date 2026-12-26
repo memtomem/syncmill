@@ -873,6 +873,34 @@ def test_a_failed_git_apply_that_wrote_nothing_restores_pending(
     assert store.load("run-1").manifest["state"] == "pending"
 
 
+def test_a_failed_git_apply_whose_source_cannot_be_read_needs_recovery(
+    monkeypatch, tmp_path: Path
+):
+    repo = _repo(tmp_path / "repo")
+    store, _ = _pending_artifact(tmp_path, repo)
+    before = repository_fingerprint(repo)
+    real_run, real_matches = artifacts_module._run_git, artifacts_module.fingerprint_matches
+    failed = []
+
+    def fail_apply(argv, **kwargs):
+        if argv[:2] == ["git", "apply"] and "--check" not in argv:
+            failed.append(argv)
+            return subprocess.CompletedProcess(argv, 1, "", "disk full")
+        return real_run(argv, **kwargs)
+
+    def unreadable_afterwards(*args):
+        if failed:
+            raise WorkspaceError("git status failed")
+        return real_matches(*args)
+
+    monkeypatch.setattr(artifacts_module, "_run_git", fail_apply)
+    monkeypatch.setattr(artifacts_module, "fingerprint_matches", unreadable_afterwards)
+    with pytest.raises(ArtifactRecoveryRequired, match="could not be verified unchanged"):
+        store.apply("run-1", repo, before)
+    assert len(failed) == 1
+    assert store.load("run-1").manifest["state"] == "applying"
+
+
 def test_a_git_apply_that_fails_halfway_is_not_reported_as_untouched(tmp_path: Path):
     """A filter that cannot restore a file (Git LFS without the object) makes
     git fail after it emptied the file, although ``--check`` passed."""
