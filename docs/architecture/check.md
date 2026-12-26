@@ -76,6 +76,14 @@ prepare both versions        check_env.py       two environments, one set of dep
   `tasks/`, and `check finish` reads `answers/`. This lets an open Claude Code session
   do the hunting and judging without starting an agent CLI.
 
+## Evidence
+
+The first sealed test is in
+[docs/review-evidence/2026-12-26-check](../review-evidence/2026-12-26-check/README.md):
+the known bug was in the report for 22 of 26 bad releases, but only 15 were stopped for
+it, and 13 of 20 releases without a known problem were let through. Do not tune on that
+set and then quote it.
+
 ## Known limits
 
 - Only what a small script can show is found. Slowdowns, races, services and

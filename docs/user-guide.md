@@ -817,7 +817,9 @@ difference that shows up every time counts. A second judgement, by another agent
 you have one, separates accidents from changes the author announced.
 
 The report starts with the answer. For each break it gives the script and both outputs.
-Then it lists what was tried and what was not. "No break found" describes what was
+Accidents that only unusual code would hit are listed as smaller breaks and do not change
+the answer; read them too, or set `fail_severity = 1` under `[check]`. Then it lists what
+was tried and what was not. "No break found" describes what was
 tried; it is not a proof.
 
 | Exit code | Meaning |
