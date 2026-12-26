@@ -223,6 +223,27 @@ def test_parse_probes_survives_raw_newlines_and_a_cut_answer():
     text = '{"probes": [{"title": "t", "code": "a = 1\nprint(a)"}, {"title": "u", "code": "pri'
     assert [p.code for p in check_hunt.parse_probes(text, "x")] == ["a = 1\nprint(a)\n"]
     assert check_hunt.is_hunt_answer(text)
+    assert not check_hunt.is_whole_answer(text)
+
+
+@pytest.mark.parametrize(
+    "text, whole, count",
+    [
+        ('{"probes": []}', True, 0),
+        ('Done:\n```json\n{"probes": [{"title": "t", "code": "a"}]}\n```\nBye.', True, 1),
+        ("I could not do it.", False, 0),
+        # A complete example or draft does not vouch for a later answer that was cut.
+        ('{"probes": []}\n{"probes": [{"title": "t", "code": "a"}, {"title": "u", "co', False, 1),
+        ('{"probes": []}\n{"covered": ["x"], "probes": [', False, 0),
+        # One broken entry: the others are used, and the loss is not hidden.
+        ('{"probes": [{"title": "t", "code": "a"}, {"title": "u", "code": "\\q"}]}', False, 1),
+        (json.dumps({"agent": "x", "output": '{"probes": [{"title": "t", "code": "a"}'}), False, 1),
+        (json.dumps({"agent": "x", "output": '{"probes": []}'}), True, 0),
+    ],
+)
+def test_a_cut_off_answer_is_used_but_not_whole(text, whole, count):
+    assert check_hunt.is_whole_answer(text) is whole
+    assert len(check_hunt.parse_probes(text, "x")) == count
 
 
 def test_the_example_shape_does_not_replace_the_answer():

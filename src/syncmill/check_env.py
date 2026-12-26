@@ -43,7 +43,6 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from email.parser import BytesParser, HeaderParser
 from pathlib import Path, PurePosixPath
@@ -51,7 +50,7 @@ from typing import Any
 
 from .agents import _sync_run
 from .check_model import CheckError, Pair, Side
-from .check_sandbox import Sandbox
+from .check_sandbox import Sandbox, refuse_when_stopped, stoppable, worker_pool
 
 PAIR_FILE = "pair.json"
 _MARKER = ".syncmill-check"
@@ -60,6 +59,7 @@ _MAX_TREE_BYTES = 2**30
 _MAX_TREE_FILES = 100_000
 _MAX_DOWNLOAD = 500 * 2**20
 _MAX_ANNOUNCEMENT = 40_000
+_MAX_TOOLS = 80  # packages the old tests may add to an environment
 _MAX_DIFF_FILE = 2 * 2**20
 
 _NAME_RE = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[([\w.,\s-]+)\])?")
@@ -108,13 +108,21 @@ _UV_KEEP = re.compile(
 _DROP_ENV = {"VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
 
 
-def _uv(args: Sequence[str], root: Path, *, timeout: int = 300, stdin: str = "") -> str:
-    """Run uv; ``CheckError`` with its own words when it refuses."""
+def _uv_program() -> str:
+    """Where uv is. Asked before any work, so that its absence is not taken for
+    a missing Python or a failed build on the way."""
     program = shutil.which("uv")
     if program is None:
         raise CheckError(
-            "uv is needed to install the two versions: https://docs.astral.sh/uv/"
+            "uv is not installed, and it installs the two versions. "
+            "Get it from https://docs.astral.sh/uv/ and make sure it is on PATH."
         )
+    return os.path.abspath(program)
+
+
+def _uv(args: Sequence[str], root: Path, *, timeout: int = 300, stdin: str = "") -> str:
+    """Run uv; ``CheckError`` with its own words when it refuses."""
+    program = _uv_program()
     env = {
         key: value for key, value in os.environ.items()
         if key not in _DROP_ENV and (not key.startswith("UV_") or _UV_KEEP.fullmatch(key))
@@ -125,11 +133,13 @@ def _uv(args: Sequence[str], root: Path, *, timeout: int = 300, stdin: str = "")
     config = home / "uv" / "uv.toml"
     chosen = ["--config-file", str(config)] if config.is_file() else ["--no-config"]
     given = root / f".uv-input-{hashlib.sha256(repr((args, stdin)).encode()).hexdigest()[:16]}"
-    command = [program, args[0], *args[1:], *chosen, "--no-progress", "--color", "never"]
+    command = [program, *args, *chosen, "--no-progress", "--color", "never"]
     try:
         given.write_text(stdin)
-        with given.open("rb") as handle:
-            done = _sync_run(command, timeout=timeout, stdin=handle, cwd=root, env=env)
+        with given.open("rb") as handle, stoppable(command) as (argv, descriptors):
+            done = _sync_run(
+                argv, timeout=timeout, stdin=handle, cwd=root, env=env, pass_fds=descriptors
+            )
     except subprocess.TimeoutExpired:
         raise CheckError(f"uv {args[0]} took longer than {timeout} s.") from None
     except OSError as exc:
@@ -179,6 +189,7 @@ class _Resolver:
         "same version wherever both sides allow it" we need.
         """
         wanted = list(wanted)
+        self._refuse_strange(wanted)
         for _ in range(8):  # one more dependency without a wheel each time
             try:
                 return self._lock(wanted, label, prefer)
@@ -187,6 +198,17 @@ class _Resolver:
                 if self.supply is None or not any([self.supply(m) for m in sorted(missing)]):
                     raise
         raise CheckError("Too many dependencies come without a wheel.")
+
+    def _refuse_strange(self, lines: Iterable[str]) -> None:
+        """uv reads these lines as a requirements file, where ``-e PATH`` builds
+        a tree on this machine and ``-r PATH`` quotes a file in its errors. They
+        come from the compared code, so only two shapes pass: a plain named
+        requirement, and a wheel we built ourselves."""
+        own = re.escape((self.root / ".work").as_uri())
+        address = re.compile(rf"[\w.-]+(\[[\w.,-]*\])? @ {own}/[^\s;#$\\]+\.whl")
+        for line in lines:
+            if not (_is_plain(line) or (address.fullmatch(line) and "/../" not in line)):
+                raise CheckError(f"Refusing to install from this requirement: {line[:200]!r}")
 
     def _lock(self, wanted: Sequence[str], label: str, prefer: str) -> str:
         output = self.root / f".lock-{label}.txt"
@@ -213,6 +235,7 @@ class _Resolver:
             self.root)
         python = venv / "bin" / "python"
         before = _link_target(python)
+        self._refuse_strange(filter(str.strip, lock.splitlines()))
         if lock.strip():
             _uv(["pip", "install", "--python", str(python), *self._install_options(), "-r",
                  "-"], self.root, stdin=lock)
@@ -221,6 +244,7 @@ class _Resolver:
 
     def install_into(self, lock: str, target: Path) -> None:
         """Unpack ``lock`` into a plain directory (for PYTHONPATH)."""
+        self._refuse_strange(filter(str.strip, lock.splitlines()))
         _uv(["pip", "install", "--python", self.python, "--target", str(target),
              *self._install_options(), "-r", "-"], self.root, stdin=lock)
 
@@ -489,6 +513,15 @@ class _Release:
         return next((f for f in self.files if f.get("packagetype") == kind), None)
 
 
+def _read(answer: Any, limit: int) -> bytes:
+    """At most one byte more than ``limit``, giving up when the person did."""
+    data = bytearray()
+    while len(data) <= limit and (part := answer.read(min(2**20, limit + 1 - len(data)))):
+        refuse_when_stopped()
+        data += part
+    return bytes(data)
+
+
 def _fetch(url: str, limit: int = _MAX_DOWNLOAD) -> bytes:
     if not url.startswith("https://"):
         raise CheckError(f"Refusing a download that is not https: {url}")
@@ -497,7 +530,7 @@ def _fetch(url: str, limit: int = _MAX_DOWNLOAD) -> bytes:
     for _ in range(3):
         try:
             with urllib.request.urlopen(request, timeout=60) as answer:
-                data = answer.read(limit + 1)
+                data = _read(answer, limit)
         except urllib.error.HTTPError as exc:
             if exc.code < 500:
                 raise
@@ -653,8 +686,16 @@ def _only_extras(requires: Iterable[str], extras: set[str]) -> list[str]:
 # stranger's tree must not reach uv.
 _PLAIN_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]*(\s*\[[\w.,\s-]*\])?\s*"
-    r"(\(?\s*(~=|[=!<>]=?=?)[^;@/]*)?(\s*;[^@/]*)?"
+    r"(\(?\s*(~=|[=!<>]=?=?)[\w\s.*+!,=<>~()-]*)?(\s*;[^@/\\$#]*)?"
 )
+
+
+def _is_plain(line: str) -> bool:
+    """One line, one name, no option after it."""
+    return (
+        line.isprintable() and re.search(r"\s-", line) is None
+        and _PLAIN_RE.fullmatch(line) is not None
+    )
 
 
 def _plain(lines: Iterable[object]) -> list[str]:
@@ -662,7 +703,26 @@ def _plain(lines: Iterable[object]) -> list[str]:
         re.sub(r"(^|\s)#.*|\s--hash.*|\\$", "", line).strip()
         for line in lines if isinstance(line, str)
     )
-    return [line for line in cleaned if line and _PLAIN_RE.fullmatch(line)]
+    return [line for line in cleaned if _is_plain(line)]
+
+
+def _applying(requires: Iterable[str], extras: set[str]) -> list[str]:
+    """``_with_extras`` for metadata the compared code wrote itself.
+
+    uv reads the same metadata from the wheel, so an address or an option in it
+    must end the check here. Left out quietly are only those of an extra nobody
+    asked for, which uv does not follow either.
+    """
+    requires = list(requires)
+    for line in requires:
+        if _is_plain(line):
+            continue
+        extra = _EXTRA_RE.fullmatch(line.rpartition(";")[2].strip())
+        if not line.isprintable() or extra is None or _normal(extra[2]) in extras:
+            raise CheckError(
+                f"The package asks for something other than a named release: {line[:200]!r}"
+            )
+    return [line for line in _with_extras(requires, extras) if _is_plain(line)]
 
 
 def _toml(path: Path) -> dict[str, Any]:
@@ -841,15 +901,19 @@ def _wheel_metadata(wheel: Path) -> tuple[str, list[str], str]:
     """(name, Requires-Dist, Requires-Python) of a wheel file."""
     try:
         with zipfile.ZipFile(wheel) as archive:
-            name = next(
+            # Exactly one: with two, uv could read the other one.
+            (name,) = (
                 item for item in archive.namelist()
                 if re.fullmatch(r"[^/]+\.dist-info/METADATA", item)
             )
             found = BytesParser().parsebytes(archive.read(name), headersonly=True)
-    except (StopIteration, zipfile.BadZipFile, OSError, KeyError) as exc:
+    except (ValueError, zipfile.BadZipFile, OSError, KeyError) as exc:
         raise CheckError(f"{wheel.name} is not a readable wheel") from exc
+    title = str(found.get("Name", ""))
+    if not _NAME_RE.fullmatch(title) or "[" in title:
+        raise CheckError(f"{wheel.name} has no usable package name")
     return (
-        str(found.get("Name", "")), [str(i) for i in found.get_all("Requires-Dist") or []],
+        title, [str(i) for i in found.get_all("Requires-Dist") or []],
         str(found.get("Requires-Python") or ""),
     )
 
@@ -1020,7 +1084,7 @@ def _compare(root: Path, modules: Sequence[str], notes: _Notes) -> tuple[list[st
         ]
         return _git_diff(root, *sides, context=5)
 
-    with ThreadPoolExecutor(8) as pool:
+    with worker_pool(8) as pool:
         return changed, "".join(pool.map(one, code))
 
 
@@ -1040,7 +1104,7 @@ def _news_rank(path: str) -> int | None:
     return 1 if any(_NEWS_RE.fullmatch(part) for part in pure.parts[:-1]) else None
 
 
-def announcement(root: Path, descriptions: tuple[str, str] = ("", "")) -> str:
+def announcement(root: Path, descriptions: tuple[str, ...] = ()) -> str:
     """What the author wrote about the change: lines added to changelogs, or to
     the package description when there is no changelog. "" when there is nothing.
     """
@@ -1058,7 +1122,7 @@ def announcement(root: Path, descriptions: tuple[str, str] = ("", "")) -> str:
         added = _added(_git_diff(root, before, f"new/src/{path}", context=0))
         if added:
             parts.append(f"From {path}:\n\n{added}")
-    if not parts and all(descriptions):
+    if not parts and len(descriptions) == 2 and all(descriptions):
         names = ("old", "new")
         for name, text in zip(names, descriptions, strict=True):
             (root / f".description-{name}").write_text(text)
@@ -1139,7 +1203,7 @@ def _install_tools(
 
     lock = attempt(wanted, "tools")
     if lock is None:  # one bad requirement must not cost the others
-        with ThreadPoolExecutor(8) as pool:
+        with worker_pool(8) as pool:
             answers = list(pool.map(
                 lambda pair: attempt([pair[1]], f"tools-{pair[0]}"), enumerate(wanted)
             ))
@@ -1151,13 +1215,35 @@ def _install_tools(
         notes.add("pytest could not be installed; the old tests cannot run.")
         (resolver.root / "tools").mkdir(exist_ok=True)
         return
-    # What both environments already have, in the same version, stays theirs.
-    shared = {
-        item for item, pin in _pins(lock).items()
-        if all(own.get(item) == pin for own in pins)
-    }
     tools = resolver.root / "tools"
-    today.install_into(_without(lock, {*shared, _normal(name)}), tools)
+
+    def install(lock: str) -> int:
+        """Whatever both environments already have, in the same version, stays theirs."""
+        shared = {
+            item for item, pin in _pins(lock).items()
+            if all(own.get(item) == pin for own in pins)
+        }
+        needed = _without(lock, {*shared, _normal(name)})
+        if len(_pins(needed)) > _MAX_TOOLS:
+            return len(_pins(needed))
+        today.install_into(needed, tools)
+        return 0
+
+    # Some projects test against every framework there is: gigabytes that say
+    # nothing about the change. Then the tests run with pytest alone.
+    try:
+        too_many = install(lock)
+        why = f"they need {too_many} more packages"
+    except CheckError as exc:
+        too_many, why = -1, str(exc)
+    if too_many:
+        notes.add(f"The test requirements were left out ({why}); tests that need them do not run.")
+        shutil.rmtree(tools, ignore_errors=True)
+        plain = attempt([], "tools")
+        if plain is None:
+            tools.mkdir(exist_ok=True)
+            return
+        install(plain)
     _compile(sandbox, Path(resolver.python), tools)
 
 
@@ -1202,7 +1288,7 @@ def _lock_sides(
         notes.add("The two versions cannot share one set of dependencies.")
         together = resolver.lock([targets[1]], "new")
     together = _without(together, {_normal(name)})
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         locks = list(pool.map(
             lambda i: resolver.lock([targets[i]], _SIDES[i], together), range(2)
         ))
@@ -1212,13 +1298,17 @@ def _lock_sides(
 
 def _finish(
     root: Path, name: str, versions: Sequence[str], pythons: Sequence[Path],
-    modules: Sequence[str], text: str | None, notes: _Notes, *, released: bool = False,
+    modules: Sequence[str], notes: _Notes, *, messages: str = "", released: bool = False,
 ) -> Pair:
     changed, diff = _compare(root, modules, notes)
-    if text is None:
-        text = announcement(root, tuple(_description(python, name) for python in pythons))
-    if not text:
+    described = () if messages else tuple(_description(item, name) for item in pythons)
+    text = announcement(root, described)
+    if not text and messages:
+        notes.add("No changelog entry about this change was found, only its commit messages.")
+    elif not text:
         notes.add("No changelog entry or commit message about this change was found.")
+    if messages:
+        text = "\n\n".join(filter(None, [text, f"From the commit messages:\n\n{messages}"]))
     (root / "change.diff").write_text(diff)
     (root / "announcement.md").write_text(text)
     sides = [
@@ -1313,6 +1403,7 @@ def prepare_packages(
 
     ``name`` may carry extras (``ipython[matplotlib]``).
     """
+    _uv_program()
     match = _NAME_RE.fullmatch(name.strip())
     if match is None:
         raise CheckError(f"Not a package name: {name!r}")
@@ -1321,7 +1412,7 @@ def prepare_packages(
             raise CheckError(f"Not a version: {version!r}")
     extras = sorted({_normal(item.strip()) for item in (match[2] or "").split(",")} - {""})
     notes = _Notes()
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         releases = list(pool.map(lambda version: _release(match[1], version), (old, new)))
     if releases[0].version == releases[1].version:
         raise CheckError(f"Both versions are {releases[0].version}.")
@@ -1336,7 +1427,7 @@ def prepare_packages(
             reason = f": {release.yanked}" if release.yanked else ""
             notes.add(f"{release.name} {release.version} was withdrawn from PyPI{reason}.")
 
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         list(pool.map(
             lambda pair: _package_source(pair[1], root / pair[0] / "src", notes),
             zip(_SIDES, releases, strict=True),
@@ -1381,7 +1472,7 @@ def prepare_packages(
     ))
     modules.sort(key=lambda item: item.split(".")[-1].startswith("_"))
     return _finish(
-        root, label, [release.version for release in releases], pythons, modules, None, notes, released=True,
+        root, label, [release.version for release in releases], pythons, modules, notes, released=True,
     )
 
 
@@ -1420,7 +1511,7 @@ def _built_target(
     if _normal(name) != _normal(label.split("[")[0]):
         raise CheckError(f"The build gave another package: {name}")
     notes.add(f"The {source.parent.name} version has no wheel; it was built here.")
-    return f"{label} @ {wheel.as_uri()}", _with_extras(requires, extras)
+    return f"{label} @ {wheel.as_uri()}", _applying(requires, extras)
 
 
 def _install_all(
@@ -1438,7 +1529,7 @@ def _install_all(
         _same_interpreter(python, link)
         return python
 
-    with ThreadPoolExecutor(3) as pool:
+    with worker_pool(3) as pool:
         tools = pool.submit(_install_tools, resolver, tests, locks, name, sandbox, notes)
         pythons = list(pool.map(side, range(2)))
         tools.result()
@@ -1509,6 +1600,10 @@ def _working_entries(repo: Path) -> Iterator[_Entry]:
     names = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     for raw in dict.fromkeys(names.split(b"\0")):
         path = os.fsdecode(raw)
+        # Git still lists the files of a tracked directory that is a link now,
+        # and reading them would read wherever it leads.
+        if any((repo / parent).is_symlink() for parent in PurePosixPath(path).parents):
+            continue
         full = repo / path
         try:
             info = full.lstat() if path else None
@@ -1577,6 +1672,7 @@ def prepare_change(
     where the change left ``base``, so newer commits on ``base`` do not show up
     as things the change undid.
     """
+    _uv_program()
     repo = Path(os.path.realpath(repo))
     repo = Path(os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     first, last = _commit(repo, base), _commit(repo, head or "HEAD")
@@ -1628,7 +1724,7 @@ def prepare_change(
         except CheckError as exc:
             return exc
 
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         wheels = list(pool.map(build, range(2)))
     failed = [wheel for wheel in wheels if isinstance(wheel, CheckError)]
     prepared: Callable[[int, Path], None] | None = None
@@ -1646,7 +1742,7 @@ def prepare_change(
     else:
         found = [_wheel_metadata(wheel) for wheel in wheels]
         name = found[1][0] or name
-        requires = [_with_extras(item[1], set()) for item in found]
+        requires = [_applying(item[1], set()) for item in found]
         listed = found[0][1]
         targets = [
             [f"{item[0]} @ {wheel.as_uri()}", *packages]
@@ -1673,7 +1769,7 @@ def prepare_change(
     versions = [forked[:12], last[:12] if head else "working tree"]
     return _finish(
         root, name, versions, pythons, list(dict.fromkeys(modules)),
-        _messages(repo, forked, last), notes,
+        notes, messages=_messages(repo, forked, last),
     )
 
 

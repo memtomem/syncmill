@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,10 @@ def test_run_probe_gives_the_raw_outcome(pair):
         ("wrote /tmp/tmpab12_x9z/f", "wrote /tmp/tmpzz99qq11/f"),
         ("{root}/old/venv/lib/a.py", "{root}/new/venv/lib/a.py"),
         ("demo 7.2.3 ready", "demo 7.2.4 ready"),
+        ("Demo/7.2.3 x", "Demo/7.2.4 x"),
+        ("{'version': '7.2.3'}", "{'version': '7.2.4'}"),
+        ("__version__ = '7.2.3'", "__version__ = '7.2.4'"),
+        ("demo-7.2.3.tar.gz", "demo-7.2.4.tar.gz"),
         (
             'Traceback (most recent call last):\n  File "a.py", line 3, in f\n    g()\nValueError: x\n',
             'Traceback (most recent call last):\n  File "b.py", line 9, in h\n    k()\n'
@@ -142,6 +147,14 @@ def test_noise_is_not_a_difference(pair, old, new):
         ("0xff", "0xfe"),
         ("mask=0x7f0011223344", "mask=0x7f0011223345"),
         ("7.2.3", "7.2.3.dev0"),
+        ("7.2.3", "7.2.4"),  # a bare number may be a result
+        ("ratio 7.2.3", "ratio 7.2.4"),
+        ("conversion 7.2.3", "conversion 7.2.4"),
+        ("version 1.5", "version 2.5"),
+        ("version 7.2.3+a", "version 7.2.4+b"),
+        ("192.168.0.0", "192.168.0.255"),
+        ("2024-01-02", "2024-02-01"),
+        ("'d41d8cd98f00b204e9800998ecf8427e'", "'0cc175b9c0f1b6a831c399e269772661'"),
         ("7.2.4", "7.2.3"),
         ("a\n", "a"),
         ("{1, 2}", "{2, 1}"),
@@ -169,6 +182,16 @@ def test_exit_code_type_and_message_are_part_of_the_outcome(pair):
     ):
         assert _seen(pair, [base], [other]).differs
     assert not _seen(pair, [base], [base]).differs
+
+
+def test_a_result_equal_to_the_version_numbers_counts(pair):
+    pair = replace(
+        pair, name="my(odd-name", old=replace(pair.old, version="1.0"),
+        new=replace(pair.new, version="2.0"),
+    )
+    assert _seen(pair, ["1.0"] * 3, ["2.0"] * 3).regression
+    assert _seen(pair, ["total: 1.0"] * 3, ["total: 2.0"] * 3).regression
+    assert not _seen(pair, ["my(odd_name 1.0"], ["my(odd_name 2.0"]).differs
 
 
 # -- the error line ------------------------------------------------------------------------

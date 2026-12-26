@@ -31,8 +31,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -62,6 +65,98 @@ _MACOS_READ = (
         for part in ("bin", "lib", "opt", "share", "Cellar", "Frameworks")
     ),
 )
+
+
+# -- stopping everything ----------------------------------------------------
+
+
+class Stopped(CheckError):
+    """The person interrupted the check while this was waiting."""
+
+
+class _StopLine:
+    """A pipe every started command watches; closing our end stops them all.
+
+    Threads cannot be interrupted, so Ctrl-C would otherwise wait for whatever
+    their commands still have to do, which can be many minutes.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ends = os.pipe()  # neither end is inherited unless asked
+        self._cut = False
+
+    def reader(self) -> int:
+        """A copy of the reading end; the caller closes it."""
+        with self._lock:
+            if self._cut:
+                raise Stopped("The check was interrupted.")
+            return os.dup(self._ends[0])
+
+    def cut(self) -> None:
+        with self._lock:
+            if not self._cut:
+                self._cut = True
+                os.close(self._ends[1])
+
+    def renew(self) -> None:
+        with self._lock:
+            if self._cut:
+                os.close(self._ends[0])
+                self._ends, self._cut = os.pipe(), False
+
+    @property
+    def is_cut(self) -> bool:
+        return self._cut
+
+
+_STOP = _StopLine()
+
+
+def refuse_when_stopped() -> None:
+    """For long work without a command of its own, such as a download."""
+    if _STOP.is_cut:
+        raise Stopped("The check was interrupted.")
+
+
+@contextmanager
+def stoppable(
+    command: Sequence[str], settings: Sequence[str] = ("env=keep",)
+) -> Iterator[tuple[list[str], tuple[int, ...]]]:
+    """(argv, ``pass_fds``) for ``command`` under the guard, ending with the check."""
+    reader = _STOP.reader()
+    try:
+        yield _guard([*settings, f"stop_fd={reader}"], command), (reader,)
+    finally:
+        os.close(reader)
+
+
+@contextmanager
+def worker_pool(jobs: int) -> Iterator[ThreadPoolExecutor]:
+    """Threads that start sandboxed commands, and end soon after Ctrl-C.
+
+    An interrupt stops every command running anywhere in this process; an
+    ordinary error only drops the work not yet started.
+    """
+    pool = ThreadPoolExecutor(max(jobs, 1))
+    try:
+        yield pool
+    except Exception:
+        pool.shutdown(cancel_futures=True)
+        raise
+    except BaseException:
+        _STOP.cut()
+        try:
+            pool.shutdown(cancel_futures=True)
+        finally:
+            _STOP.renew()
+        raise
+    pool.shutdown()
+
+
+def _guard(settings: Sequence[str], command: Sequence[str]) -> list[str]:
+    guard = os.path.abspath(check_guard.__file__)
+    return [sys.executable, "-I", "-S", guard, *settings, "--", *command]
 
 
 @dataclass(frozen=True)
@@ -118,22 +213,58 @@ def _is_broad(path: Path) -> bool:
     return real == Path("/") or real == home or real in home.parents
 
 
-def runtime_paths(program: str) -> list[Path]:
-    """Directories ``program`` needs besides the system's: where a virtual
-    environment's interpreter really lives, following every link on the way."""
-    found: list[Path] = []
-    here = Path(os.path.abspath(program))
-    for _ in range(20):
-        if not here.is_symlink():
+@dataclass(frozen=True)
+class Runtime:
+    """What a program needs besides the system's files and ``read``."""
+
+    links: tuple[tuple[Path, str], ...]  # (link, what it says), recreated as is
+    paths: tuple[Path, ...]  # real files and directories
+
+
+_SYSTEM_TOPS = ("usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32", "etc", "nix")
+
+
+def runtime_of(program: str) -> Runtime:
+    """Follow ``program`` to the real interpreter, one path component at a time.
+
+    Links on the way are passed on as links: what lies beside them, in
+    ~/.local/bin for one, is nobody's business. Only where the interpreter really
+    lives is shared.
+    """
+    links: list[tuple[Path, str]] = []
+    here, rest = Path("/"), list(Path(os.path.abspath(program)).parts[1:])
+    for _ in range(1000):
+        if not rest:
             break
-        here = Path(os.path.normpath(here.parent / os.readlink(here)))
-        for spot in (here, Path(os.path.realpath(here.parent)) / here.name):
-            prefix = spot.parent.parent
-            found.append(spot if _is_broad(prefix) else prefix)
-    return [
-        path for path in dict.fromkeys(found)
-        if path.exists() and path != Path("/usr") and Path("/usr") not in path.parents
-    ]
+        part = rest.pop(0)
+        if part == "..":
+            here = here.parent
+            continue
+        step = here / part
+        if not step.is_symlink():
+            here = step
+            continue
+        target = os.readlink(step)
+        if step.parts[1] not in _SYSTEM_TOPS:
+            links.append((step, target))
+        if os.path.isabs(target):
+            here = Path("/")
+        rest[:0] = [item for item in Path(target).parts if item != "/"]
+        if len(links) > 40:
+            break
+    if not links or not here.is_file() or here.parts[1] in _SYSTEM_TOPS:
+        return Runtime(tuple(dict.fromkeys(links)), ())
+    prefix = here.parent.parent
+    # An interpreter installed straight into ~/.local or the home directory
+    # shares its prefix with everything else kept there.
+    if _is_broad(prefix) or prefix == Path(os.path.realpath(Path.home())) / ".local":
+        found = [
+            here, *prefix.glob("lib/python3*"), *prefix.glob("lib/libpython3*"),
+            *prefix.glob("include/python3*"),
+        ]
+    else:
+        found = [prefix]
+    return Runtime(tuple(dict.fromkeys(links)), tuple(found))
 
 
 class Sandbox:
@@ -177,11 +308,13 @@ class Sandbox:
                 code, _text(out), _text(err), seconds=time.monotonic() - started, **how
             )
 
+        reader = _STOP.reader()
+        argv.insert(argv.index("--"), f"stop_fd={reader}")
         try:
             done = _sync_run(
                 argv, timeout=timeout, output_max_bytes=self.limits.output_mb * _MB,
                 stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/",
-                start_new_session=True,
+                start_new_session=True, pass_fds=(reader,),
             )
         except subprocess.TimeoutExpired as exc:
             return result(124, exc.output, exc.stderr, timed_out=True)
@@ -190,6 +323,10 @@ class Sandbox:
             return result(check_guard.STOPPED_EXIT, b"", reason, stopped=reason)
         except OSError as exc:
             raise CheckError(f"Cannot start the sandbox: {exc}") from exc
+        finally:
+            os.close(reader)
+        # Its answer is not the command's: never let it count as an outcome.
+        refuse_when_stopped()
         stderr, stopped = _text(done.stderr), ""
         if done.returncode == check_guard.STOPPED_EXIT:
             stderr, mark, tail = stderr.rpartition(check_guard.STOPPED_PREFIX)
@@ -205,8 +342,7 @@ class Sandbox:
         ]
         if write is not None:
             settings += [f"disk={limits.scratch_mb * _MB}", f"disk_path={write}"]
-        guard = os.path.abspath(check_guard.__file__)
-        return [sys.executable, "-I", "-S", guard, *settings, "--", *argv]
+        return _guard(settings, argv)
 
 
 def _text(raw: object) -> str:
@@ -317,8 +453,13 @@ class BubblewrapSandbox(Sandbox):
             args += ["--ro-bind", "/nix/store", "/nix/store"]
         args += ["--proc", "/proc", "--dev", "/dev", *memory_dir("/dev/shm")]
         args += [*memory_dir(_SCRATCH), "--dir", _HOME]
-        for real, shown in _shared([*read, *runtime_paths(cmd[0])]):
-            args += ["--ro-bind", real, shown]
+        runtime = runtime_of(cmd[0])
+        for link, target in runtime.links:
+            args += ["--symlink", target, str(link)]
+        through = {link for link, _ in runtime.links}
+        for real, shown in _shared([*read, *runtime.paths]):
+            if real == shown or not through & {Path(shown), *Path(shown).parents}:
+                args += ["--ro-bind", real, shown]
         if write is not None:
             _refuse_broad(write)
             args += ["--bind", os.path.realpath(write), os.path.abspath(write)]
@@ -405,7 +546,7 @@ class SeatbeltSandbox(Sandbox):
         _refuse_broad(write)
         # Rules match real paths: /tmp and /var are links to /private/... here.
         place = os.path.realpath(write)
-        shared = [real for real, _ in _shared([*read, *runtime_paths(cmd[0])])]
+        shared = [real for real, _ in _shared([*read, *runtime_of(cmd[0]).paths])]
         readable = list(dict.fromkeys([
             *(path for path in _MACOS_READ if os.path.exists(path)), *shared,
         ]))

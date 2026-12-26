@@ -23,12 +23,11 @@ import signal
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
 from .check_model import CheckError, Observation, Outcome, Pair, Probe, SideName
-from .check_sandbox import Sandbox, SandboxResult, find_sandbox
+from .check_sandbox import Sandbox, SandboxResult, find_sandbox, worker_pool
 
 # Fixed, so that a check gives the same answer tomorrow. Not 0, which switches
 # hash randomisation off.
@@ -167,10 +166,20 @@ def _without_durations(key: Key) -> Key:
 
 
 def _names_only_its_version(pair: Pair, old: Key, new: Key) -> bool:
-    """True when the sides differ only in saying their own version number."""
+    """True when the sides differ only in saying which version they are.
+
+    The number must be exactly the side's own and follow the package's name or
+    the word "version"; anywhere else (a bare ``1.0``) it may be a result.
+    """
+    names = {pair.name.partition("[")[0], *pair.modules, *(m.split(".")[0] for m in pair.modules)}
+    known = "|".join(
+        "[-_.]+".join(re.escape(part) for part in re.split(r"[-_.]+", name) if part)
+        for name in sorted(names) if name.strip("-_.")
+    )
+    before = rf"(?i:(?<![A-Za-z0-9])(?:{known}|_*version_*))[\s'\":=/,(@-]{{1,5}}v?"
 
     def blank(text: str, version: str) -> str:
-        return re.sub(rf"(?<![\w.]){re.escape(version)}(?![\w]|\.\d)", "<version>", text)
+        return re.sub(rf"({before}){re.escape(version)}(?![\w+]|\.\d)", r"\1<version>", text)
 
     def key(value: Key, version: str) -> Key:
         return (value[0], value[1], blank(value[2], version), blank(value[3], version))
@@ -227,7 +236,7 @@ def replay(
                 return seen_so_far
         return seen_so_far
 
-    with ThreadPoolExecutor(max(jobs, 1)) as pool:
+    with worker_pool(jobs) as pool:
         return list(pool.map(one, probes))
 
 

@@ -640,7 +640,7 @@ def _is_test(path: str) -> bool:
         any(part in {"test", "tests"} for part in pure.parts[:-1])
         or pure.name.startswith("test_")
         or pure.stem.endswith("_test")
-        or pure.name == "conftest.py"
+        or pure.name in {"conftest.py", "test.py", "tests.py"}
     )
 
 
@@ -658,8 +658,9 @@ def _reaches_users(pair: Pair, path: str) -> bool:
 # ── Reading answers ──────────────────────────────────────────────────────
 
 
-def _objects(text: str) -> Iterator[Any]:
-    """Every JSON value starting at a ``{`` that is not inside an earlier one.
+def _objects(text: str) -> Iterator[tuple[Any, int]]:
+    """Every JSON value starting at a ``{`` that is not inside an earlier one,
+    with the position after it.
     ``strict=False``: agents put raw newlines and tabs into strings."""
     decoder = json.JSONDecoder(strict=False)
     at = text.find("{")
@@ -671,35 +672,38 @@ def _objects(text: str) -> Iterator[Any]:
         except (ValueError, RecursionError):
             end = at + 1
         else:
-            yield value
+            yield value, end
         at = text.find("{", end)
 
 
 def _answer(output: object, keys: tuple[str, ...]) -> tuple[dict | None, list[dict]]:
     """The answer object and its entries. The last complete answer wins, as an
-    agent may quote the requested shape first. When none is complete (an answer
-    cut off by a limit), the entries that did arrive are still used."""
+    agent may quote the requested shape first. No object means that the answer is
+    not whole: cut off by a limit, or broken in one place. The entries that can
+    be read are still returned then, but others may be missing."""
     if not isinstance(output, str):
         return None, []
     found: dict | None = None
     entries: list[dict] = []
     loose: list[dict] = []
-    for value in _objects(output):
+    rest = 0  # where the text after the last complete answer starts
+    for value, end in _objects(output):
         if not isinstance(value, dict):
             continue
         if set(value) >= {"output"} and isinstance(value["output"], str) and len(value) <= 3:
             inner, inner_entries = _answer(value["output"], keys)  # a stored answer file
             if inner is not None or inner_entries:
-                found, entries = inner, inner_entries
+                found, entries, loose, rest = inner, inner_entries, [], end
             continue
         key = next((k for k in keys if isinstance(value.get(k), list)), None)
         if key is None:
             loose.append(value)
             continue
-        found = value
+        found, loose, rest = value, [], end
         entries = [entry for entry in value[key] if isinstance(entry, dict)]
-    if found is None and not entries:
-        return None, loose
+    started = re.search(rf'"(?:{"|".join(keys)})"\s*:\s*\[', output[rest:])
+    if found is None or started:
+        return None, [*entries, *loose]
     return found, entries
 
 
@@ -711,6 +715,12 @@ def is_hunt_answer(output: object) -> bool:
     message without the object does not, and must not read as "nothing found"."""
     found, entries = _answer(output, _PROBE_KEYS)
     return found is not None or bool(_entries_to_probes(entries, ""))
+
+
+def is_whole_answer(output: object) -> bool:
+    """Whether a hunting answer arrived complete. One that was cut off has probes
+    worth replaying, but says nothing about what the hunter wrote after them."""
+    return _answer(output, _PROBE_KEYS)[0] is not None
 
 
 def _number(value: object, default: float) -> float:

@@ -3,11 +3,15 @@ does not work; what is generated for macOS is checked as text."""
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -20,8 +24,10 @@ from syncmill.check_sandbox import (
     SandboxResult,
     SeatbeltSandbox,
     find_sandbox,
-    runtime_paths,
+    runtime_of,
     seatbelt_profile,
+    stoppable,
+    worker_pool,
 )
 
 
@@ -107,27 +113,64 @@ def test_missing_read_path_is_an_error(bwrap, tmp_path):
         bwrap.argv(["/bin/true"], read=[tmp_path / "nope"], write=None)
 
 
-def test_runtime_paths_follow_every_link(tmp_path):
+def _links(program: Path) -> dict[Path, str]:
+    return dict(runtime_of(str(program)).links)
+
+
+def test_runtime_follows_every_link_and_shares_the_last_prefix(tmp_path):
     real = tmp_path / "store" / "cpython-3.12.5" / "bin"
     real.mkdir(parents=True)
     (real / "python3.12").write_text("")
     (tmp_path / "store" / "cpython-3.12").symlink_to("cpython-3.12.5")
     venv = tmp_path / "venv" / "bin"
     venv.mkdir(parents=True)
-    (venv / "python").symlink_to(tmp_path / "store" / "cpython-3.12" / "bin" / "python3.12")
-    assert runtime_paths(str(venv / "python")) == [
-        tmp_path / "store" / "cpython-3.12", tmp_path / "store" / "cpython-3.12.5",
-    ]
+    target = tmp_path / "store" / "cpython-3.12" / "bin" / "python3.12"
+    (venv / "python").symlink_to(target)
+    found = runtime_of(str(venv / "python"))
+    assert found.paths == (tmp_path / "store" / "cpython-3.12.5",)
+    assert dict(found.links) == {
+        venv / "python": str(target), tmp_path / "store" / "cpython-3.12": "cpython-3.12.5",
+    }
 
 
-def test_runtime_path_below_home_shares_the_file_alone(monkeypatch, tmp_path):
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "python3").write_text("")
-    (tmp_path / "venv" / "bin").mkdir(parents=True)
-    link = tmp_path / "venv" / "bin" / "python"
-    link.symlink_to(tmp_path / "bin" / "python3")
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    assert runtime_paths(str(link)) == [tmp_path / "bin" / "python3"]
+@pytest.fixture
+def local_python(monkeypatch, box):
+    """``uv python install`` puts a link into ~/.local/bin, next to anything."""
+    home = box / "home"
+    store = home / ".local" / "share" / "uv" / "python" / "cpython-3.12.5"
+    for folder in (home / ".local" / "bin", store / "bin", home / ".local/share/keyrings"):
+        folder.mkdir(parents=True)
+    (home / ".local" / "share" / "keyrings" / "login").write_text("hunter2")
+    (home / ".local" / "bin" / "own-tool").write_text("hunter2")
+    (store / "bin" / "python3.12").write_text("#!/bin/sh\ncat \"$@\"\necho ran\n")
+    (store / "bin" / "python3.12").chmod(0o755)
+    (home / ".local" / "bin" / "python3.12").symlink_to(store / "bin" / "python3.12")
+    (box / "venv" / "bin").mkdir(parents=True)
+    link = box / "venv" / "bin" / "python"
+    link.symlink_to(home / ".local" / "bin" / "python3.12")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    return link, home, store
+
+
+def test_a_link_in_local_bin_does_not_share_what_is_beside_it(bwrap, local_python):
+    link, home, store = local_python
+    assert runtime_of(str(link)).paths == (store,)
+    argv = bwrap.argv([str(link)], read=[link.parent.parent], write=None)
+    shared = {argv[i + 2] for i, item in enumerate(argv) if item.endswith("bind")}
+    assert str(store) in shared
+    assert not {str(home), str(home / ".local"), str(home / ".local" / "bin")} & shared
+
+
+def test_an_interpreter_installed_into_local_shares_only_python(local_python):
+    link, home, _ = local_python
+    local = home / ".local"
+    (local / "bin" / "python3.12").unlink()
+    (local / "bin" / "python3.12").write_text("")
+    (local / "lib" / "python3.12").mkdir(parents=True)
+    (local / "lib" / "other-app").mkdir()
+    assert runtime_of(str(link)).paths == (
+        local / "bin" / "python3.12", local / "lib" / "python3.12",
+    )
 
 
 # -- choosing one ----------------------------------------------------------------
@@ -283,6 +326,69 @@ def test_guard_passes_results_through():
     assert done.returncode == 137
 
 
+# -- Ctrl-C -------------------------------------------------------------------------------
+
+
+def _interrupt_soon(ready) -> threading.Thread:
+    """What Ctrl-C does: SIGINT to this process while the main thread waits."""
+
+    def press() -> None:
+        limit = time.monotonic() + 20
+        while not ready() and time.monotonic() < limit:
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGINT)  # as a terminal does: to the process
+
+    thread = threading.Thread(target=press)
+    thread.start()
+    return thread
+
+
+def test_ctrl_c_ends_running_workers_at_once(box):
+    started = box / "started"
+    late = []
+
+    def work(index: int) -> None:
+        late.append(index)
+        with stoppable(["/bin/sh", "-c", f"echo x >> {started}; exec sleep 60"]) as (argv, fds):
+            subprocess.run(argv, pass_fds=fds, stderr=subprocess.DEVNULL, check=False)
+
+    begun = time.monotonic()
+    presser = _interrupt_soon(lambda: started.exists() and started.read_text() == "x\nx\n")
+    with pytest.raises(KeyboardInterrupt), worker_pool(2) as pool:
+        list(pool.map(work, range(6)))
+    presser.join()
+    assert time.monotonic() - begun < 25
+    assert len(late) < 6  # what had not begun never does
+    # The next check in the same process starts afresh.
+    with stoppable(["/bin/echo", "again"]) as (argv, fds):
+        assert subprocess.run(argv, pass_fds=fds, capture_output=True).stdout == b"again\n"
+
+
+def test_nothing_starts_after_an_interrupt(bwrap, monkeypatch):
+    line = check_sandbox._StopLine()
+    monkeypatch.setattr(check_sandbox, "_STOP", line)
+    monkeypatch.setattr(check_sandbox, "_sync_run", lambda *a, **k: pytest.fail("started"))
+    line.cut()
+    with pytest.raises(check_sandbox.Stopped):
+        bwrap.run(["/bin/true"], read=[])
+
+
+def test_an_ordinary_error_in_a_worker_stops_nobody_else():
+    def work(index: int) -> bytes:
+        if index == 0:
+            raise CheckError("one failed")
+        with stoppable(["/bin/sh", "-c", "sleep 0.3; echo done"]) as (argv, fds):
+            done.append(subprocess.run(argv, pass_fds=fds, capture_output=True).stdout)
+
+    done: list[bytes] = []
+    with pytest.raises(CheckError, match="one failed"), worker_pool(2) as pool:
+        futures = [pool.submit(work, 1), pool.submit(work, 0)]
+        while not futures[0].running():
+            time.sleep(0.01)
+        futures[1].result()
+    assert done == [b"done\n"]
+
+
 # -- for real ------------------------------------------------------------------------------
 
 
@@ -406,3 +512,25 @@ def test_kernel_doors_are_shut():
 @needs_bwrap
 def test_real_program_is_found():
     assert shutil.which("bwrap") and find_sandbox().available() is None
+
+
+@needs_bwrap
+def test_a_program_behind_links_starts_without_its_neighbours(local_python):
+    link, home, _ = local_python
+    secrets = [str(home / ".local/share/keyrings/login"), str(home / ".local/bin/own-tool")]
+    done = BubblewrapSandbox().run([str(link), *secrets], read=[link.parent.parent])
+    assert done.stdout == "ran\n", done.stderr
+    assert done.stderr.count("No such file") == 2
+
+
+@needs_bwrap
+def test_ctrl_c_ends_a_sandboxed_command(box):
+    presser = _interrupt_soon((box / "up").exists)
+    begun = time.monotonic()
+    with pytest.raises(KeyboardInterrupt), worker_pool(1) as pool:
+        pool.submit(
+            BubblewrapSandbox().run, ["/bin/sh", "-c", "touch up; sleep 100"], read=[],
+            write=box, timeout=100,
+        ).result()
+    presser.join()
+    assert time.monotonic() - begun < 25

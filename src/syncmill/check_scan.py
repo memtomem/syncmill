@@ -31,21 +31,23 @@ import copy
 import functools
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import textwrap
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 
 from .check_env import tools_path
 from .check_model import CheckError, Pair, Probe, Side
-from .check_sandbox import Sandbox
+from .check_sandbox import Sandbox, worker_pool
 
 _WORKERS = 4
 _MODULE_LIMIT = 700
@@ -53,6 +55,8 @@ _SCRIPT_SECONDS = 2  # one small script
 _BATCH_SECONDS = 14  # one round of small scripts
 _TEST_SECONDS = 12  # one pass over the old test files
 _SCAN_SECONDS = 90  # a whole scan; what it has not reached by then stays unknown
+_SURFACE_SECONDS = 60  # listing the names of one side
+_MAX_OUTPUT = 32_000_000  # bytes read back from one sandboxed run
 _SCRIPT_LIMIT = 3_000  # variations tried per check
 _MAX_SURFACE = 20
 _MAX_EXAMPLES = 15
@@ -72,7 +76,7 @@ _SKIP_MODULES = (
 # child, so a module that only works after another was imported is noticed and
 # a crash loses one module.
 _SURFACE_DRIVER = r'''
-import ast, importlib, importlib.util, inspect, json, os, re, signal, sys, types, typing, warnings
+import ast, importlib, importlib.util, inspect, json, os, re, signal, sys, time, types, typing, warnings
 
 spec = json.load(open(sys.argv[1]))
 TOPS = tuple(spec["modules"])
@@ -279,6 +283,7 @@ def listing():
 
 def main():
     skip = re.compile(spec["skip"])
+    began = time.monotonic()
     names = [m for m in listing() if not skip.search(m)]
     if len(names) > 80:  # a large package: what changed and what re-exports it
         near = set(spec["stems"])
@@ -288,23 +293,28 @@ def main():
     running, out = {}, {}
 
     def reap():
-        pid, _ = os.wait()
+        pid, status = os.wait()
         name, path = running.pop(pid)
         try:
             with open(path) as f:
                 out[name] = json.load(f)
         except Exception:
-            out[name] = {"ok": False, "error": "the interpreter stopped while importing it"}
+            late = os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGALRM
+            out[name] = {"ok": False, "late": True} if late else {"ok": False, "error": "the interpreter stopped while importing it"}
         if os.path.exists(path):
             os.unlink(path)
 
     for i, name in enumerate(names):
         while len(running) >= spec["workers"]:
             reap()
+        left = began + spec["budget"] - time.monotonic()
+        if left <= 0:
+            out[name] = {"ok": False, "late": True}
+            continue
         path = os.path.join(spec["scratch"], "m%d.json" % i)
         pid = os.fork()
         if pid == 0:
-            signal.setitimer(signal.ITIMER_REAL, 30)
+            signal.setitimer(signal.ITIMER_REAL, min(30, left + 1))
             null = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(null, fd)
@@ -739,6 +749,11 @@ class _Run:
     stdout: str
     error: str
     stale: bool = False  # a deprecation warning was shown
+    shown: str | None = None  # stdout without the side's own version number
+
+    @property
+    def compared(self) -> str:
+        return _plain(self.stdout if self.shown is None else self.shown)
 
     @property
     def ok(self) -> bool:
@@ -762,20 +777,23 @@ _ADDRESS = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
 _SITE = re.compile(r"/[^\s'\"]*/site-packages/")
 
 
-_VERSION_TEXT = re.compile(r"\d+(?:\.\d+){1,3}(?:[a-z]+\d*)?(?: \d{1,2} [A-Z][a-z]{2} \d{4})?")
-
-
 def _plain(text: str) -> str:
     text = _SITE.sub("<site>/", _ADDRESS.sub("<address>", text))
-    return re.sub(r"(\.py:)\d+|'(?=[0-9a-f]*\d)[0-9a-f]{7,40}'", r"\1#", text)
+    return re.sub(r"(\.py:)\d+", r"\1#", text)
 
 
-def _same_but_version(old: str, new: str) -> bool:
-    """Outputs that differ only in version numbers: ``'1.2.3'``, ``Lib 1.2``.
-    Plain decimals (``1.5``) are values, not versions."""
-    if not re.search(r"\d+\.\d+\.\d+|version", f"{old}\n{new}", re.I):
-        return False
-    return _VERSION_TEXT.sub("<v>", _plain(old)) == _VERSION_TEXT.sub("<v>", _plain(new))
+def _own_version(text: str, version: str, names: Iterable[str], code: str) -> str:
+    """``text`` with this side's own version taken out where it is certain to
+    be that: after the package's name or the word version, or as the whole
+    answer to ``package.__version__``. Any other number is a result."""
+    number = re.escape(version) + r"(?!\w|\.\d)"
+    if re.search(r"\b__version__\)*\s*$", code) and re.fullmatch(
+            rf"['\"]?{number}['\"]?\s*", text):
+        return "<version>"
+    words = "|".join(re.escape(n).replace("_", "[-_.]").replace(r"\-", "[-_.]")
+                     for n in names if n)
+    return re.sub(rf"(?i)(\b(?:{words}|\w*version)[^\w\n]{{1,4}}v?){number}",
+                  r"\1<version>", text)
 
 
 def _error_kind(error: str) -> str:
@@ -800,9 +818,37 @@ def _difference(old: _Run | None, new: _Run | None) -> str | None:
         return _error_kind(new.error)
     if "<address>" in _plain(old.stdout) + _plain(new.stdout):
         return None  # how an opaque object presents itself
-    if _plain(old.stdout) == _plain(new.stdout) or _same_but_version(old.stdout, new.stdout):
-        return None
-    return "value"
+    return "value" if old.compared != new.compared else None
+
+
+def _written_rows(folder: int) -> list[object]:
+    """The JSON lines in the ``out*`` files of an open directory.
+
+    Sandboxed code wrote them and may have put anything there: only regular
+    files are opened, never through a link or waiting for a writer, and only
+    ``_MAX_OUTPUT`` bytes are read in all. What is cut off counts as not run.
+    """
+    rows: list[object] = []
+    left = _MAX_OUTPUT
+    for name in sorted(n for n in os.listdir(folder) if n.startswith("out"))[:5000]:
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+        except OSError:
+            continue
+        facts = os.fstat(fd)
+        if not stat.S_ISREG(facts.st_mode) or facts.st_nlink != 1:
+            os.close(fd)
+            continue
+        with os.fdopen(fd, "rb") as file:
+            data = file.read(left)
+        left -= len(data)
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except (ValueError, RecursionError):
+                continue
+    return rows
 
 
 class _Lab:
@@ -816,6 +862,13 @@ class _Lab:
         self.count = 0
         self.scripts_run = 0
         self.deadline = monotonic() + _SCAN_SECONDS
+        self.late: set[str] = set()  # modules not looked at in time
+
+    def leave_notes(self) -> None:
+        """For ``scan_notes``; next to the scratch directories, where the
+        sandbox cannot write."""
+        path = self.home.parent / f"{self.home.name}-not-reached.json"
+        path.write_text(json.dumps(sorted(self.late)), encoding="utf-8")
 
     def place(self, label: str) -> Path:
         self.count += 1
@@ -827,37 +880,44 @@ class _Lab:
         self, side: Side, place: Path, driver: str, spec: dict[str, object], *,
         timeout: int, seed: int = 0, tests: bool = False,
     ) -> list[object]:
-        """Run ``driver`` on ``side``; the JSON lines it wrote."""
-        scratch = place / "scratch"
-        scratch.mkdir(exist_ok=True)
-        (place / "driver.py").write_text(driver, encoding="utf-8")
-        spec = {**spec, "workers": _WORKERS, "scratch": str(scratch),
-                "out": str(place / "out")}
-        (place / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
-        read, env = [side.root], {"PYTHONHASHSEED": str(seed), "PYTHONDONTWRITEBYTECODE": "1"}
-        tools = tools_path(self.pair)
-        if tests and tools.is_dir():
-            read.append(tools)
-            env["PYTHONPATH"] = str(tools)
-        self.sandbox.run(
-            [str(side.python), str(place / "driver.py"), str(place / "spec.json")],
-            read=read, write=place, cwd=place, env=env, timeout=timeout,
-        )
-        rows: list[object] = []
-        for path in sorted(place.glob("out*")):
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    continue
-        shutil.rmtree(scratch, ignore_errors=True)
-        return rows
+        """Run ``driver`` on ``side``; the JSON lines it wrote.
+
+        ``place`` may hold what sandboxed code left there in an earlier call,
+        so the host creates nothing in it under a name that code could know.
+        The driver and its settings live outside it and are read-only there.
+        """
+        control = Path(tempfile.mkdtemp(prefix="driver-", dir=self.home))
+        work = Path(tempfile.mkdtemp(prefix="run-", dir=place))
+        # Held open from before the run: replacing the directory by a link
+        # afterwards does not move it.
+        folder = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            (work / "scratch").mkdir()
+            (control / "driver.py").write_text(driver, encoding="utf-8")
+            spec = {**spec, "workers": _WORKERS, "scratch": str(work / "scratch"),
+                    "out": str(work / "out")}
+            (control / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+            read = [side.root, control]
+            env = {"PYTHONHASHSEED": str(seed), "PYTHONDONTWRITEBYTECODE": "1"}
+            tools = tools_path(self.pair)
+            if tests and tools.is_dir():
+                read.append(tools)
+                env["PYTHONPATH"] = str(tools)
+            self.sandbox.run(
+                [str(side.python), str(control / "driver.py"), str(control / "spec.json")],
+                read=read, write=place, cwd=place, env=env, timeout=timeout,
+            )
+            return _written_rows(folder)
+        finally:
+            os.close(folder)
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(control, ignore_errors=True)
 
     def surface(self, side: Side) -> dict[str, dict]:
         rows = self.drive(
             side, self.place(f"surface-{side.name}"), _SURFACE_DRIVER,
             {"modules": self.pair.modules, "skip": _SKIP_MODULES, "limit": _MODULE_LIMIT,
-             "stems": sorted(_changed_stems(self.pair))},
+             "stems": sorted(_changed_stems(self.pair)), "budget": _SURFACE_SECONDS},
             timeout=_SCAN_SECONDS,
         )
         return rows[0] if rows and isinstance(rows[0], dict) else {}
@@ -879,10 +939,16 @@ class _Lab:
              "seconds": 10 if fresh else _SCRIPT_SECONDS, "budget": budget},
             timeout=budget + 60, seed=seed,
         )
-        return {
-            row[0]: _Run(*row[1:])
-            for row in rows if isinstance(row, list) and len(row) == 6
-        }
+        names = (self.pair.name, *self.pair.modules)
+        runs = {}
+        for row in rows:
+            if not isinstance(row, list) or [type(v) for v in row] != [int, int, bool, str, str, bool]:
+                continue
+            number, *result = row
+            if 0 <= number < len(codes):
+                runs[number] = _Run(*result, shown=_own_version(
+                    result[2], side.version, names, codes[number]))
+        return runs
 
     def both(
         self, codes: Sequence[str], preload: Iterable[str] = (), *,
@@ -901,7 +967,7 @@ class _Lab:
             )
             new = {i: part[n] for n, i in enumerate(kept) if n in part}
         else:
-            with ThreadPoolExecutor(2) as pool:
+            with worker_pool(2) as pool:
                 left = pool.submit(self.batch, self.pair.old, codes, preload, fresh=fresh, seed=seed, budget=budget)
                 right = pool.submit(self.batch, self.pair.new, codes, preload, fresh=fresh, seed=seed, budget=budget)
                 old, new = left.result(), right.result()
@@ -2436,8 +2502,6 @@ def _example_scripts(
         if before is None or not before.ok:
             continue
         what = _difference(before, after)
-        if "version" in script.code.rsplit("\n", 2)[-2].lower() and what == "value":
-            continue
         if what is not None and after is not None:
             if example.origin != "guess":  # refusing a wild guess is no loss
                 hits.append(_Hit(script, example, kind, what, before, after))
@@ -2584,7 +2648,8 @@ def _lay_out(lab: _Lab, side: Side, label: str) -> tuple[Path, Path, list[str]]:
             continue
         target = tree / "_site" / home
         if not target.exists():
-            shutil.copytree(site / home, target, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(site / home, target, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
         rel = (source / file).relative_to(inside[home])
         names.append(str(Path("_site", home, rel)))
         # The whole directory: data files and helpers belong to the tests.
@@ -2592,11 +2657,11 @@ def _lay_out(lab: _Lab, side: Side, label: str) -> tuple[Path, Path, list[str]]:
         part = Path(*rel.parts[: first + 1]) if first is not None and first < len(
             rel.parts) - 1 else rel
         if (inside[home] / part).is_dir():
-            shutil.copytree(inside[home] / part, target / part, dirs_exist_ok=True,
+            shutil.copytree(inside[home] / part, target / part, symlinks=True, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__"))
         else:
             (target / part).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(inside[home] / part, target / part)
+            shutil.copy2(inside[home] / part, target / part, follow_symlinks=False)
     for path in inside.values():
         shutil.rmtree(tree / path.relative_to(source), ignore_errors=True)
     near = _nearness(lab.pair)
@@ -2611,8 +2676,6 @@ def _run_tests(
 ) -> tuple[dict[str, dict], list[dict]]:
     """Outcomes by test id, and the recorded calls when asked for."""
     place, tree, names = laid
-    for stale in place.glob("out*"):
-        stale.unlink()
     path = [str(tree / "_site")] if (tree / "_site").is_dir() else []
     rewrite = [str(p.relative_to(tree)) for n in {Path(n).parent for n in names}
                for p in (tree / n).glob("*.py")] if record else []
@@ -2625,11 +2688,11 @@ def _run_tests(
     )
     outcomes, calls = {}, []
     for row in rows:
-        if not isinstance(row, list) or len(row) != 2:
+        if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str):
             continue
-        if row[0] == "":
-            calls.extend(row[1])
-        else:
+        if row[0] == "" and isinstance(row[1], list):
+            calls.extend(r for r in row[1] if isinstance(r, dict))
+        elif isinstance(row[1], dict) and "ok" in row[1]:
             outcomes[row[0]] = row[1]
     return outcomes, calls
 
@@ -2742,14 +2805,31 @@ def _numbered(old: dict[str, dict]) -> dict[str, dict[str, int]]:
     }
 
 
+def scan_notes(pair: Pair) -> tuple[str, ...]:
+    """What the last ``surface_probes`` had no time to look at, one line."""
+    try:
+        late = json.loads((pair.root / "scan" / "surface-not-reached.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return ()
+    names = [m for m in late if re.fullmatch(r"\w+(\.\w+)*", str(m))]
+    if not names:
+        return ()
+    more = f" and {len(names) - 8} more" if len(names) > 8 else ""
+    return (f"Not scanned, no time left: {', '.join(names[:8])}{more}.",)
+
+
 def surface_probes(pair: Pair, sandbox: Sandbox) -> list[Probe]:
     """What the new version no longer offers or accepts, best first."""
     lab = _Lab(pair, sandbox, "surface")
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         old, new = pool.map(lab.surface, (pair.old, pair.new))
     if not old or not new:
         # One side unread is not a side without names.
         raise CheckError(f"{pair.name} is too large to list its names in time")
+    # A module one side had no time for is unknown on both, not gone.
+    lab.late = {m for rows in (old, new) for m, row in rows.items() if row.get("late")}
+    lab.leave_notes()
+    old, new = ({m: r for m, r in rows.items() if m not in lab.late} for rows in (old, new))
     news = _Announcement(pair.announcement)
     names = lab.confirm(_surface_scripts(old, new, news, _words(pair)))
     by_fold: dict[str, list[tuple[_Script, _Run, _Run]]] = defaultdict(list)
@@ -2796,7 +2876,7 @@ def old_test_probes(pair: Pair, sandbox: Sandbox) -> list[Probe]:
     laid = [_lay_out(lab, side, "tests") for side in (pair.old, pair.new)]
     near = _nearness(pair)
     files = [n for n in laid[0][2] if near(n) < 2] or laid[0][2][:20]
-    with ThreadPoolExecutor(2) as pool:
+    with worker_pool(2) as pool:
         old, new = (r[0] for r in pool.map(
             lambda a: _run_tests(lab, a[0], a[1], files=files), zip((pair.old, pair.new), laid, strict=True)))
     broken = [n for n, row in old.items() if row["ok"] and new.get(n, {}).get("how") == "failed"]

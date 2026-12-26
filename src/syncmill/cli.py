@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import types
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -7226,6 +7227,10 @@ def _check_errors(root: list[Path]) -> Iterator[None]:
         ValueError, RuntimeError, subprocess.SubprocessError,
     ) as exc:
         raise failed(str(exc)) from exc
+    except Exception as exc:
+        # A bug, or data nobody expected. Uncaught, it would exit 1 like a break.
+        secho(traceback.format_exc(), err=True)
+        raise failed(f"unexpected error ({type(exc).__name__}: {exc})") from exc
     finally:
         close_event_loop()
 
@@ -7422,10 +7427,13 @@ def check_run(run_id: str, repo: Path, setup: tuple[str, ...], **choices) -> Non
         source = Path(manifest["repo_root"])
 
         def prepare(root: Path, sandbox) -> tuple[Pair, list[str]]:
-            clone, base, head, notes = change_check.run_commits(
-                source, manifest["source_fingerprint"], patch, root
-            )
-            pair = prepare_change(clone, base, head, root, sandbox=sandbox, setup=list(setup))
+            with tempfile.TemporaryDirectory(prefix=".source-", dir=root.parent) as place:
+                clone, base, head, notes = change_check.run_commits(
+                    source, manifest["source_fingerprint"], patch, Path(place)
+                )
+                pair = prepare_change(
+                    clone, base, head, root, sandbox=sandbox, setup=list(setup)
+                )
             return dataclasses.replace(
                 pair,
                 old=dataclasses.replace(pair.old, version="source"),

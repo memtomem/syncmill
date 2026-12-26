@@ -19,6 +19,8 @@ and whoever answers the prompts, an agent CLI or a person:
     tasks/NN.md  tasks/judge-NN.md    prompts
     answers/NN.json                   answers, one per prompt, any text that
                                       contains the JSON object the prompt asks for
+    answers/NN.partial.json           an answer that was cut off, once a whole one
+                                      replaced it; its scripts are still replayed
     work/  judge/                     working directories of hunters and judges
     report.json report.md scripts/    the result
 
@@ -78,7 +80,7 @@ Mode = Literal["agents", "manual", "scanners"]
 
 EXIT_CODES = {"no_break_found": 0, "breaks": 1, "incomplete": 2}
 
-_HEAVY = ("old", "new", "tools", "work", "judge", "source", "replay", "scan", ".work", "run")
+_HEAVY = ("old", "new", "tools", "work", "judge", "replay", "scan", ".work", "run")
 _OUTPUT_SHOWN_CHARS = 4000
 _COPY_FILE_MAX_BYTES = 5 * 1024 * 1024
 #: Files that coding agents obey when they find them in a tree. The compared
@@ -200,6 +202,10 @@ def _answer_path(root: Path, task_id: str) -> Path:
     return root / "answers" / f"{task_id}.json"
 
 
+def _partial_id(task_id: str) -> str:
+    return f"{task_id}.partial"
+
+
 def _read_answer(root: Path, task_id: str) -> tuple[str, str]:
     """``(who, text)`` of an answer, ``("", "")`` when there is none. A file this
     module wrote names its agent; anything else was put there by hand."""
@@ -305,7 +311,10 @@ class _Recorder:
             result = await self._agent.aexecute(prompt, workdir, timeout)
         if result.status is TaskStatus.COMPLETED:
             path = _answer_path(self._root, self._task_id)
-            if self._usable(self._task_id, result.output) or not path.exists():
+            usable = self._usable(self._task_id, result.output)
+            if usable and path.exists():
+                os.replace(path, _answer_path(self._root, _partial_id(self._task_id)))
+            if usable or not path.exists():
                 _write_json(path, {"agent": self.agent_id, "output": result.output})
         return result
 
@@ -395,14 +404,23 @@ def _state(root: Path) -> dict:
 
 
 def _scan(pair: Pair, tools: Tools, options: Options) -> list[Observation]:
-    """Differences found without any model, replayed. Kept in ``scan.json``."""
+    """Differences found without any model, replayed. Kept in ``scan.json``.
+
+    Going on with a check runs the scans that did not finish again, and only
+    those."""
     path = pair.root / "scan.json"
+    before = _read_json(pair.root / "scans.json") or {}
     stored = _load_observations(path, "scan")
-    if stored is not None:
+    if stored is not None and not before.get("problems"):
         return stored
+    done = before.get("finished", []) if stored is not None else []
     probes: list[Probe] = []
-    status: dict[str, list[str]] = {"finished": [], "problems": []}
+    status: dict[str, list[str]] = {
+        "finished": list(done), "problems": [], "notes": list(before.get("notes", [])) if done else [],
+    }
     for title, scan in tools.scanners:
+        if title in done:
+            continue
         if scan is check_scan.old_test_probes and pair.released:
             # Authors publish what passes their own tests: 29 of 29 release
             # pairs gave nothing here. It pays off on a change under review.
@@ -410,12 +428,17 @@ def _scan(pair: Pair, tools: Tools, options: Options) -> list[Observation]:
         options.say(f"Scanning {title}")
         try:
             found = scan(pair, tools.sandbox)
-        except (CheckError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            status["problems"].append(f"The scan of {title} did not finish: {_line(exc)}")
+        except Exception as exc:  # a scan reads what strangers wrote: any error is a gap
+            why = _line(exc) if isinstance(exc, CheckError) else f"{type(exc).__name__}: {_line(exc)}"
+            status["problems"].append(f"The scan of {title} did not finish: {why}")
             continue
         status["finished"].append(title)
+        if scan is check_scan.surface_probes:
+            status["notes"].extend(check_scan.scan_notes(pair))
         probes.extend(found)
-    seen = _replay(pair, _distinct(probes), tools, options)
+    known = stored or []
+    fresh = _distinct(probes, [o.probe for o in known])
+    seen = [*known, *_replay(pair, fresh, tools, options)]
     _write_json(pair.root / "scans.json", status)
     _save_observations(path, "scan", seen)
     return seen
@@ -464,7 +487,7 @@ def _write_tasks(pair: Pair, scanned: Sequence[Observation], options: Options) -
 
 def _hunt(root: Path, tasks: Sequence[dict], options: Options, work: _Work) -> None:
     def usable(task_id: str, output: str) -> bool:
-        return check_hunt.is_hunt_answer(output)
+        return check_hunt.is_whole_answer(output)
 
     agents = options.agents
     questions = [
@@ -484,7 +507,8 @@ def _hunt(root: Path, tasks: Sequence[dict], options: Options, work: _Work) -> N
 
 
 def _collect(root: Path, tasks: Sequence[dict], work: _Work) -> list[Probe]:
-    """The probes in the answers. A task without a readable answer is a gap."""
+    """The probes in the answers. A task without a whole answer is a gap, even
+    when the scripts that did arrive are used."""
     probes: list[Probe] = []
     gaps: dict[str, str] = {}
     for task in tasks:
@@ -493,9 +517,16 @@ def _collect(root: Path, tasks: Sequence[dict], work: _Work) -> list[Probe]:
             state = "could not be read" if output.strip() else "is missing"
             work.problems.append(f"{task['title']}: the answer to task {task['id']} {state}")
             continue
+        if not check_hunt.is_whole_answer(output):
+            work.problems.append(
+                f"{task['title']}: the answer to task {task['id']} was cut off or is damaged; "
+                "only the scripts that could be read were used"
+            )
+        found = check_hunt.parse_probes(output, who)
+        earlier, partial = _read_answer(root, _partial_id(task["id"]))
+        found += check_hunt.parse_probes(partial, earlier)
         probes.extend(
-            replace(probe, id=f"{task['id']}-{number}")
-            for number, probe in enumerate(check_hunt.parse_probes(output, who), 1)
+            replace(probe, id=f"{task['id']}-{number}") for number, probe in enumerate(found, 1)
         )
         for gap in check_hunt.parse_coverage(output)[1][:3]:
             gaps.setdefault(gap.casefold(), f"Not reached by an agent ({task['title']}): {gap}")
@@ -699,7 +730,7 @@ def _conclude(
     # Folded together first: a rare form of a common break belongs to that break.
     accidents = group(lambda v: v.judgement == "accidental" and v.severity > 0)
     breaks = tuple(f for f in accidents if f.verdict.severity >= bar)
-    read = sum(check_hunt.is_hunt_answer(_read_answer(root, t["id"])[1]) for t in tasks)
+    read = sum(check_hunt.is_whole_answer(_read_answer(root, t["id"])[1]) for t in tasks)
     shortened = sum(bool(t.get("shortened")) for t in tasks)
     if shortened and hunting:
         work.notes.append(
@@ -785,6 +816,7 @@ def _advance(
     scanned = _scan(pair, tools, options)
     scans = _read_json(root / "scans.json") or {}
     work.problems.extend(scans.get("problems", []))
+    work.notes.extend(scans.get("notes", []))
     work.scans = scans.get("finished", [])
     tasks = state.get("tasks")
     if options.mode == "scanners":
@@ -818,11 +850,12 @@ def _tidy(root: Path) -> None:
 # ── Comparing a retained run with its base ───────────────────────────────
 
 
-def run_commits(repo: Path, fingerprint: object, patch: bytes, root: Path) -> tuple[
-    Path, str, str, list[str]
-]:
+def run_commits(
+    repo: Path, fingerprint: object, patch: bytes, place: Path
+) -> tuple[Path, str, str, list[str]]:
     """``(repository, base, head, notes)`` for a run's patch, built in a private
-    clone under ``root``; ``repo`` itself is only read.
+    clone under ``place``; ``repo`` itself is only read. ``place`` is not the
+    check directory: ``check_env.prepare_change`` wants that one empty.
 
     The base is the source as it is now when it still matches the run, or when
     the patch still fits; the source without the patch when it was applied."""
@@ -831,7 +864,7 @@ def run_commits(repo: Path, fingerprint: object, patch: bytes, root: Path) -> tu
     notes: list[str] = []
     try:
         unchanged = fingerprint_matches(repo, fingerprint)
-        snapshot = capture_repository_snapshot(repo, "source", root)
+        snapshot = capture_repository_snapshot(repo, "source", place)
     except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
         raise CheckError(f"cannot read the repository of this run: {exc}") from exc
     control = snapshot.control_repo
@@ -839,7 +872,7 @@ def run_commits(repo: Path, fingerprint: object, patch: bytes, root: Path) -> tu
     def patched(*flags: str) -> tuple[str, str] | None:
         """The captured source and the same with the patch applied, as two
         commits, the state without the patch being the other one's parent."""
-        index = root / "source" / "check.index"
+        index = snapshot.run_root / "check.index"
         index.unlink(missing_ok=True)
         env = isolated_git_env({
             "GIT_INDEX_FILE": str(index),
@@ -863,7 +896,8 @@ def run_commits(repo: Path, fingerprint: object, patch: bytes, root: Path) -> tu
         parent = snapshot.source_head
         commits = []
         for tree in trees:
-            made = git("git", "commit-tree", tree, "-p", parent, "-m", "syncmill check")
+            # No message: it would be read as what the author said about the change.
+            made = git("git", "commit-tree", tree, "-p", parent, "-m", "")
             if written.returncode != 0 or made.returncode != 0:
                 raise CheckError("cannot record this run's patch for the comparison")
             parent = made.stdout.decode().strip()

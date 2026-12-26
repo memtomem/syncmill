@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import zlib
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -13,6 +17,7 @@ from test_check_hunt import make_pair
 from syncmill import check as change_check
 from syncmill import check_env, cli
 from syncmill.check_model import CheckError, Probe
+from syncmill.check_sandbox import Sandbox, SandboxResult
 from syncmill.config import SyncmillConfig
 
 ANNOUNCED = "2.0: label() now returns repr() of its argument"
@@ -95,6 +100,19 @@ def test_a_failed_preparation_exits_2(world, monkeypatch):
     result = invoke(*PACKAGE)
     assert result.exit_code == 2
     assert "demo 2.0 is not on PyPI" in result.stderr
+
+
+@pytest.mark.parametrize("error", [KeyError("x"), TypeError("x"), zlib.error("x")])
+def test_an_unexpected_error_does_not_read_as_a_break(world, monkeypatch, error):
+    def fails(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(change_check, "_conclude", fails)
+    result = invoke(*PACKAGE)
+    assert result.exit_code == 2
+    assert f"unexpected error ({type(error).__name__}" in result.stderr
+    assert "Traceback" in result.stderr
+    assert f"syncmill check finish {world['dirs']()[0]}" in result.stderr
 
 
 def test_no_sandbox_exits_2_before_anything_is_created(world, monkeypatch, tmp_path):
@@ -221,3 +239,111 @@ def test_terminal_output_is_escaped(world):
     )
     result = invoke(*PACKAGE, "--agent", "none")
     assert "bad" in result.stdout and "\x1b" not in result.stdout
+
+
+# ── A retained run, prepared for real ────────────────────────────────────
+
+
+class NoSandbox(Sandbox):
+    """Only byte-compiling asks for a sandbox here, and it may do nothing."""
+
+    def with_limits(self, **limits):
+        return self
+
+    def run(self, cmd, **kwargs):
+        return SandboxResult(0, "", "")
+
+
+def offline_uv(args, root, *, timeout=300, stdin=""):
+    """uv without an index: real empty environments, nothing to install."""
+    if args[0] == "venv":
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", args[-1]], check=True)
+    elif args[:2] == ["pip", "compile"]:
+        Path(args[args.index("-o") + 1]).write_text("")
+    elif "--target" in args:
+        Path(args[args.index("--target") + 1]).mkdir()
+    return ""
+
+
+def run_installed(pair, probes, sandbox, runs, jobs):
+    """Replay with the environments the preparation made, on their own paths."""
+    from syncmill.check_model import Observation, Outcome
+
+    def one(side, code):
+        done = subprocess.run(
+            [str(side.python), "-I", "-c", code], capture_output=True, text=True, cwd=side.root,
+        )
+        error = (done.stderr.strip().splitlines() or [""])[-1]
+        return Outcome(done.returncode, done.stdout, error)
+
+    seen = [(p, one(pair.old, p.code), one(pair.new, p.code)) for p in probes]
+    return [Observation(p, old, new, runs, True, old != new) for p, old, new in seen]
+
+
+@pytest.fixture
+def retained(monkeypatch, tmp_path, git_repo):
+    """A project with uncommitted work and a stored run that changes it; only
+    PyPI, the sandbox and the scanners are not the real ones."""
+    from syncmill.artifacts import ArtifactStore
+    from syncmill.models import Task, TaskResult, TaskStatus
+    from syncmill.project import project_id
+    from syncmill.worktree import repository_fingerprint
+
+    monkeypatch.setenv("SYNCMILL_CHECK__ROOT", str(tmp_path / "checks"))
+    monkeypatch.setenv("SYNCMILL_RUNS__ROOT", str(tmp_path / "runs"))
+    monkeypatch.setattr(check_env, "_uv", offline_uv)
+    script = "import demo\nprint(demo.total(x for x in [1, 2]))\n"
+    monkeypatch.setattr(
+        change_check, "default_tools",
+        lambda: change_check.Tools(
+            NoSandbox(),
+            (("names", lambda pair, sandbox: [Probe("s1", "Generators", script, "surface")]),),
+            run_installed,
+        ),
+    )
+    (git_repo / "demo.py").write_text("def total(xs):\n    return sum(xs)\n")
+    patch = (
+        "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1,2 +1,2 @@\n"
+        " def total(xs):\n-    return sum(xs)\n+    return sum(xs[:])\n"
+    )
+    task = Task(prompt="speed up total")
+    store = ArtifactStore(tmp_path / "runs", project_id(git_repo, None))
+    store.save(
+        run_id="run-1", task=task, repo_root=git_repo, snapshot_commit="head", strategy="route",
+        source_fingerprint=repository_fingerprint(git_repo),
+        result=TaskResult(task.id, "claude", TaskStatus.COMPLETED, "ok", 0, 0.1, patch=patch),
+    )
+    return git_repo
+
+
+@pytest.mark.parametrize("state", ["pending", "applied"])
+def test_check_run_prepares_and_compares_a_real_run(retained, tmp_path, state):
+    if state == "applied":
+        (retained / "demo.py").write_text("def total(xs):\n    return sum(xs[:])\n")
+    before = (retained / "demo.py").read_text()
+    result = invoke("run", "run-1", "--repo", retained, "--agent", "none", "--json", "--keep")
+    assert result.exit_code == 2, result.output  # reproduced, and nobody judged it
+    report = json.loads(result.stdout)
+    [found] = [f["observation"] for f in report["unclear"]]
+    assert found["old"]["stdout"] == "3\n"
+    assert found["new"]["error"].startswith("TypeError")
+    assert (report["old_version"], report["new_version"]) == ("source", "run run-1")
+    assert any("already applied" in note for note in report["notes"]) == (state == "applied")
+    # One check directory, and nothing of the private clone beside or inside it.
+    [root] = (tmp_path / "checks").iterdir()
+    assert not (root / "source").exists()
+    assert (root / "announcement.md").read_text() == ""
+    assert (retained / "demo.py").read_text() == before
+    # `finish` finds everything it needs in that directory.
+    again = invoke("finish", root, "--agent", "none", "--json")
+    assert json.loads(again.stdout)["unclear"] == report["unclear"]
+
+
+def test_a_run_that_cannot_be_prepared_leaves_no_clone(retained, tmp_path, monkeypatch):
+    def refuses(args, root, **kwargs):
+        raise CheckError("no index")
+
+    monkeypatch.setattr(check_env, "_uv", refuses)
+    result = invoke("run", "run-1", "--repo", retained, "--agent", "none")
+    assert result.exit_code == 2 and "no index" in result.stderr
+    assert not [p for p in (tmp_path / "checks").iterdir() if p.name.startswith(".source-")]

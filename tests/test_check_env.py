@@ -167,6 +167,8 @@ def test_only_plain_requirements_pass():
         "a", "b[x]>=1,<2 ; python_version > '3'", "c==1  # why", "d (>=5.0.2)", "e==1 --hash=sha256:0",
         "-r other.txt", "--index-url https://evil", "-e .", "./local", "f @ https://evil/f.whl",
         "git+https://evil/x", "https://evil/x.whl", "../x", "", {"include-group": "x"},
+        "a>=1\n-e /evil", "a\n-r /secret", "a>=1\x0c-e .", "a>=1 --config-settings x=y", "a>=${SECRET}",
+        "a ; x == '\\1'", "-e",
     ]
     assert check_env._plain(listed) == [
         "a", "b[x]>=1,<2 ; python_version > '3'", "c==1", "d (>=5.0.2)", "e==1",
@@ -215,6 +217,107 @@ def test_setup_lines():
     for line in ("pip install -r x.txt", "pip install git+https://e/x", "pip install", 'a "b'):
         with pytest.raises(CheckError):
             split([line])
+
+
+@pytest.fixture
+def host_uv(monkeypatch):
+    """Stands where uv starts: whatever reaches it is used outside the sandbox."""
+    seen: list[str] = []
+
+    def run(command, **how):
+        seen.append(how["stdin"].read().decode())
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(check_env, "_sync_run", run)
+    monkeypatch.setattr(check_env.shutil, "which", lambda name: f"/bin/{name}")
+    return seen
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "-e /evil/tree", "-r /etc/passwd", "--index-url https://evil", "ok>=1\n-e /evil/tree",
+        "ok\r-r /etc/passwd", "/evil/tree", "./tree", "x @ file:///evil/tree",
+        "x @ https://evil/x.whl", "file:///evil/x.whl", "x @ {work}/../../evil/x.whl",
+        "x @ {work}/a.whl -e /evil", "x @ {work}/tree", "",
+    ],
+)
+def test_only_names_and_our_own_wheels_reach_uv(host_uv, tmp_path, line):
+    (tmp_path / ".work").mkdir()
+    work = (tmp_path / ".work").as_uri()
+    resolver = check_env._Resolver(tmp_path, sys.executable)
+    line = line.replace("{work}", work)
+    with pytest.raises(CheckError, match="Refusing to install"):
+        resolver.lock(["fine>=1", line], "both")
+    if line and "\n" not in line:
+        with pytest.raises(CheckError, match="Refusing to install"):
+            resolver.install_into(f"fine==1\n{line}\n", tmp_path / "t")
+    assert host_uv == []
+    resolver.lock(["fine[x]>=1 ; python_version > '3'", f"demo[y] @ {work}/old/demo-1.whl"], "both")
+    assert len(host_uv) == 1
+
+
+def _wheel(path: Path, metadata: str) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("demo-1.0.dist-info/METADATA", metadata)
+    return path
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Requires-Dist: -e /evil/tree", "Requires-Dist: ok\n -e /evil/tree",
+        "Requires-Dist: ok @ file:///evil/tree",
+        "Requires-Dist: ok @ file:///evil/tree ; extra == 'a' or python_version > '3'",
+        "Requires-Dist: -r /etc/passwd ; extra == 'a' or extra == 'b'",
+    ],
+)
+def test_requirements_a_build_made_up_do_not_reach_uv(
+    host_uv, tmp_path, monkeypatch, repo, header
+):
+    """The review's attack: setup.py writes any metadata it likes."""
+    path, _ = repo
+
+    def build(source, work, *rest):
+        return _wheel(work / "demo-1.0-py3-none-any.whl", f"Name: demo\n{header}\n\n")
+
+    monkeypatch.setattr(check_env, "build_wheel", build)
+    with pytest.raises(CheckError, match="other than a named release"):
+        prepare_change(
+            path, "main", None, tmp_path / "c", sandbox=RecordingSandbox(), setup=[]
+        )
+    assert host_uv == []
+
+
+def test_an_address_in_an_extra_nobody_asked_for_is_harmless():
+    listed = ["ok>=1", "tool @ git+https://example.org/tool ; extra == 'dev'"]
+    assert check_env._applying(listed, set()) == ["ok>=1"]
+    with pytest.raises(CheckError):
+        check_env._applying(listed, {"dev"})
+
+
+def test_a_wheel_must_name_itself(tmp_path):
+    for name in ("-e /evil #", "", "x @ file:///evil"):
+        with pytest.raises(CheckError, match="usable package name"):
+            check_env._wheel_metadata(_wheel(tmp_path / "w.whl", f"Name: {name}\n\n"))
+
+
+def test_a_wheel_describes_itself_once(tmp_path):
+    path = _wheel(tmp_path / "w.whl", "Name: demo\nRequires-Dist: x @ file:///evil\n\n")
+    with zipfile.ZipFile(path, "a") as archive, pytest.warns(UserWarning, match="Duplicate"):
+        archive.writestr("demo-1.0.dist-info/METADATA", "Name: demo\n\n")
+    with pytest.raises(CheckError, match="not a readable wheel"):
+        check_env._wheel_metadata(path)
+
+
+def test_missing_uv_is_said_first(pypi, repo, sandbox, tmp_path, monkeypatch):
+    which = check_env.shutil.which
+    monkeypatch.setattr(check_env.shutil, "which", lambda n, **k: None if n == "uv" else which(n))
+    with pytest.raises(CheckError, match="uv is not installed"):
+        prepare_packages("demo", "1.0", "1.1", tmp_path / "c", sandbox=sandbox)
+    with pytest.raises(CheckError, match="uv is not installed"):
+        prepare_change(repo[0], "main", None, tmp_path / "c", sandbox=sandbox, setup=[])
+    assert not (tmp_path / "c").exists()
 
 
 def test_uv_gets_index_settings_but_not_resolution_ones(tmp_path, monkeypatch):
@@ -346,6 +449,7 @@ def uv(monkeypatch):
     def use(**how):
         fake = FakeUv(**how)
         monkeypatch.setattr(check_env, "_uv", fake)
+        monkeypatch.setattr(check_env, "_uv_program", lambda: "/bin/uv")
         return fake
 
     return use
@@ -355,6 +459,14 @@ def uv(monkeypatch):
 def sandbox():
     RecordingSandbox.calls = []
     return RecordingSandbox()
+
+
+def test_huge_test_requirements_are_left_out(pypi, uv, sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr(check_env, "_MAX_TOOLS", 0)
+    uv()
+    pair = prepare_packages("demo", "1.0", "1.1", tmp_path / "c", sandbox=sandbox)
+    assert not (tools_path(pair) / "mock-2.dist-info").exists()
+    assert any("test requirements were left out" in note for note in pair_notes(pair))
 
 
 def test_prepare_packages(pypi, uv, sandbox, tmp_path):
@@ -556,12 +668,41 @@ def test_prepare_change_uses_the_fork_point_and_the_working_tree(repo, uv, sandb
     assert (path / ".git" / "index").read_bytes() == index
     assert _tree(pair.old.source) == {"mod.py": "def f(): return 1\n", ".gitignore": "*.log\n"}
     assert set(_tree(pair.new.source)) == {"mod.py", "extra.py", ".gitignore"}
-    assert pair.new.version == "working tree" and pair.announcement == "Return two"
+    assert pair.new.version == "working tree" and pair.announcement == (
+        "From the commit messages:\n\nReturn two"
+    )
     assert pair.changed == ("extra.py", "mod.py") and set(pair.modules) == {"extra", "mod"}
     site = check_env._site_packages(pair.new.python)
     assert (site / "_syncmill_check.pth").read_text() == f"{pair.new.source}\n"
     notes = " ".join(pair_notes(pair))
     assert "where this change left main" in notes and "used from its source" in notes
+    assert "No changelog entry about this change was found, only its commit messages." in notes
+
+
+def test_prepare_change_reads_the_changelog_too(repo, uv, sandbox, tmp_path):
+    path, _ = repo
+    (path / "CHANGELOG.md").write_text("## Next\n\nf() now returns two.\n")
+    uv()
+    pair = prepare_change(path, "main", None, tmp_path / "c", sandbox=sandbox, setup=[])
+    assert "f() now returns two." in pair.announcement and "Return two" in pair.announcement
+    assert not [note for note in pair_notes(pair) if "changelog" in note]
+
+
+def test_a_tracked_directory_turned_link_is_not_followed(repo, uv, sandbox, tmp_path):
+    path, git = repo
+    (path / "conf" / "deep").mkdir(parents=True)
+    (path / "conf" / "deep" / "key").write_text("placeholder")
+    git("add", "-A")
+    git("commit", "-qm", "conf")
+    outside = tmp_path / "private" / "deep"
+    outside.mkdir(parents=True)
+    (outside / "key").write_text("hunter2")
+    subprocess.run(["rm", "-r", str(path / "conf")], check=True)
+    (path / "conf").symlink_to(outside.parent)
+    uv()
+    pair = prepare_change(path, "main", None, tmp_path / "c", sandbox=sandbox, setup=[])
+    assert "hunter2" not in "".join(_tree(pair.new.source).values())
+    assert not (pair.new.source / "conf").exists()
 
 
 def test_prepare_change_between_commits(repo, uv, sandbox, tmp_path):

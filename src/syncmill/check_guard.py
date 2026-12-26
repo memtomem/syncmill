@@ -7,7 +7,12 @@ three limits cannot be set on a command from outside in any other portable way:
 - the kernel's per-user process limit does not apply to root, and memory limits
   are per process, so a fork bomb is only stopped by counting the whole tree;
 - a full disk is the sum of many files, each below the file size limit;
-- the sandbox must die with syncmill, even when syncmill is killed outright.
+- the command must die with syncmill, even when syncmill is killed outright, and
+  when the person presses Ctrl-C while a worker thread waits for it.
+
+``stop_fd`` is the reading end of a pipe syncmill holds: its end of file means
+stop, whether syncmill closed it or is gone. ``env=keep`` passes our environment
+on; only for programs of the person's own, such as uv.
 
 Usage: check_guard.py KEY=VALUE... -- COMMAND...   (keys: see ``_KEYS``)
 """
@@ -25,7 +30,7 @@ import time
 STOPPED_EXIT = 125
 STOPPED_PREFIX = "syncmill-check: stopped: "
 SECCOMP_MARK = "@SECCOMP@"
-_KEYS = {"procs", "rss", "as", "fsize", "cpu", "disk", "disk_path"}
+_KEYS = {"procs", "rss", "as", "fsize", "cpu", "disk", "disk_path", "stop_fd", "env"}
 _POLL_SECONDS = 0.1
 # The kernel exempts root from the process limit, so there the watcher alone
 # stands between a fork bomb (thousands of processes a second) and the machine.
@@ -186,6 +191,8 @@ def _disk_bytes(path: str) -> int:
 
 def _broken_limit(child: int, limits: dict[str, str], *, disk: bool) -> str:
     procs, rss = int(limits.get("procs", 0)), int(limits.get("rss", 0))
+    if not procs and not rss:
+        return ""
     if sys.platform == "linux":
         pids = _descendants(child, procs or 100000)
         count = len(pids)
@@ -266,7 +273,10 @@ def main(argv: list[str]) -> int:
     os.set_blocking(wake_writer, False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
     signal.set_wakeup_fd(wake_writer)
-    as_root = sys.platform == "linux" and os.geteuid() == 0
+    stop = [int(limits["stop_fd"])] if "stop_fd" in limits else []
+    for descriptor in stop:
+        os.set_inheritable(descriptor, False)
+    as_root = sys.platform == "linux" and os.geteuid() == 0 and "procs" in limits
     child = os.fork()
     if child == 0:
         try:
@@ -276,7 +286,9 @@ def main(argv: list[str]) -> int:
             _behave()
             # Process 1 of the sandbox is the sandbox program itself, and the
             # code inside can read its environment: pass nothing of ours on.
-            os.execve(command[0], command, {"PATH": "/usr/bin:/bin"})
+            keep = limits.get("env") == "keep"
+            env = dict(os.environ) if keep else {"PATH": "/usr/bin:/bin"}
+            os.execve(command[0], command, env)
         except BaseException as exc:  # the child must never return into main
             os.write(2, f"syncmill-check: cannot start: {exc}\n".encode())
         os._exit(126)
@@ -287,7 +299,8 @@ def main(argv: list[str]) -> int:
         done, status = os.waitpid(child, os.WNOHANG)
         if done:
             break
-        if select.select([wake_reader], [], [], pause)[0]:
+        ready = select.select([wake_reader, *stop], [], [], pause)[0]
+        if wake_reader in ready:
             os.read(wake_reader, 512)
             continue
         pause = _ROOT_POLL_SECONDS if as_root else _POLL_SECONDS
@@ -295,15 +308,15 @@ def main(argv: list[str]) -> int:
         disk = now >= disk_at
         if disk:
             disk_at = now + _DISK_SECONDS
-        if os.getppid() != parent:
-            reason = "syncmill went away"
+        if ready or os.getppid() != parent:
+            reason = "syncmill stopped"
         else:
             reason = _broken_limit(child, limits, disk=disk)
         if reason:
             os.kill(child, signal.SIGKILL)  # the sandbox dies with its parent
             os.waitpid(child, 0)
             break
-    if sys.platform != "linux":
+    if sys.platform != "linux":  # on Linux the process namespace did it
         _kill_leftovers()
     if reason:
         os.write(2, f"\n{STOPPED_PREFIX}{reason}\n".encode())

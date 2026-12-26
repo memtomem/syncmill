@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -255,6 +256,33 @@ def test_unreadable_answers_are_asked_once_more_then_reported(pair):
     assert any("could not be read" in note for note in report.notes)
 
 
+CUT = json.dumps({"probes": [FOUND[0], FOUND[1]]})[:-60]
+
+
+def test_a_cut_off_answer_is_used_and_reported(pair):
+    agent = FakeAgent("claude", output=CUT)
+    report = check.start(
+        pair, options(agent), tools(run_both, ("none", lambda pair, sandbox: [])),
+    )
+    assert len(agent.calls) == 6 + 2  # each task once more, then the judge twice
+    assert report.answer == "incomplete"
+    assert titles(report.unclear) == ["Generators are refused"]
+    assert report.tried["scripts from agents"] == 1
+    assert "parts of the change read by an agent" not in report.tried
+    assert sum("was cut off" in note for note in report.notes) == 3
+
+
+def test_a_whole_answer_keeps_what_the_cut_off_one_found(pair):
+    first = FakeAgent("claude", output=CUT)
+    check.start(pair, options(first), tools())
+    again = Hunter("claude", [], VERDICTS)
+    report = check.finish(pair.root, options(again), tools())
+    assert len(again.hunts) == 3
+    assert report.answer == "breaks"
+    assert titles(report.breaks) == ["Generators are refused"]
+    assert not any("was cut off" in note for note in report.notes)
+
+
 def test_scanners_alone_do_not_claim_a_verdict(pair):
     report = check.start(pair, options(mode="scanners"), tools())
     assert report.answer == "incomplete"
@@ -272,6 +300,44 @@ def test_a_scanner_that_fails_is_a_gap_not_a_crash(pair):
     report = check.start(pair, options(mode="scanners"), tools(run_both, ("old tests", fails)))
     assert report.answer == "incomplete"
     assert any("old tests did not finish: no tests shipped" in n for n in report.notes)
+
+
+@pytest.mark.parametrize("error", [KeyError("x"), TypeError("x"), AttributeError("x"), zlib.error()])
+def test_no_error_of_a_scanner_ends_the_check(pair, error):
+    def fails(pair, sandbox):
+        raise error
+
+    report = check.start(
+        pair, options(mode="scanners"), tools(run_both, ("odd", fails), ("names", surface)),
+    )
+    assert any(f"odd did not finish: {type(error).__name__}" in n for n in report.notes)
+    assert titles(report.unclear) == ["demo.legacy is gone"]
+
+
+def test_finishing_repeats_only_the_scans_that_failed(pair):
+    ran = []
+    broken = [True]
+
+    def names(pair, sandbox):
+        ran.append("names")
+        return surface(pair, sandbox)
+
+    def flaky(pair, sandbox):
+        ran.append("flaky")
+        if broken:
+            raise CheckError("machine was busy")
+        return [Probe("s1", "Sets", SET, "old-tests"), Probe("s2", "Again", LEGACY, "old-tests")]
+
+    both = tools(run_both, ("names", names), ("flaky", flaky))
+    agent = Hunter("claude", [], {**VERDICTS, "{1, 2}": ("unclear", 1, "slices", NONE)})
+    assert check.start(pair, options(agent), both).answer == "incomplete"
+    broken.clear()
+    report = check.finish(pair.root, options(agent), both)
+    assert ran == ["names", "flaky", "flaky"]
+    assert report.answer == "no_break_found"
+    assert sorted(titles(report.unclear)) == ["Sets", "demo.legacy is gone"]
+    check.finish(pair.root, options(agent), both)
+    assert len(ran) == 3
 
 
 def test_answers_written_by_hand_in_two_rounds(pair):
@@ -466,6 +532,8 @@ def test_run_commits_find_the_base(run_patch, tmp_path, state):
     assert git(clone, "show", f"{base}:demo.py") == "a = 1\n"
     assert git(clone, "show", f"{head}:demo.py") == "a = 2\n"
     assert git(clone, "merge-base", base, head).strip() == base
+    # Our own commits must not pass for something the author announced.
+    assert not git(clone, "log", "--format=%B", f"{base}..{head}").strip()
     assert bool(notes) == (state != "unchanged")
     assert git(repo, "status", "--porcelain") == status
 
