@@ -702,6 +702,22 @@ def test_a_refused_candidate_tool_is_reported_by_position_only(monkeypatch):
     assert "planted" not in res.output
 
 
+def test_a_validation_report_quotes_a_key_that_contains_a_dot(monkeypatch):
+    # Unquoted, both settings would read teams.a.capabilities.agents.
+    out = _team_list_error(
+        monkeypatch,
+        json.dumps(
+            {
+                "a.capabilities": {"agents": "x"},
+                "a": {"agents": ["codex"], "capabilities": {"agents": "x"}},
+            }
+        ),
+    )
+    lines = out.splitlines()
+    assert "teams.`a.capabilities`.agents" in lines
+    assert "teams.a.capabilities.agents" in lines
+
+
 def test_a_validation_report_escapes_a_validator_message():
     from pydantic import BaseModel, ValidationError, model_validator
 

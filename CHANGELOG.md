@@ -170,6 +170,10 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- The TUI and the dashboard no longer show the value of a setting that is refused
+  when they reload the configuration (#352). The value could be a password or a
+  token. The notification now names the setting and the reason, as the command
+  line does. A few settings still quote the value in the reason itself.
 - A nested Git repository an agent creates is no longer lost (#336). A patch
   holds only its commit id, so the run ended `Completed` and `syncmill apply`
   left an empty directory. `run` and the final node of `workflow run` now fail,
@@ -186,9 +190,9 @@ All notable changes to SyncMill are documented here.
   (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.
   With `control_plan_enabled = true`, Toolgraph refuses the whole control plan
   for one such key, so in strict mode with `unavailable_policy = "warn"` the run
-  started without a verdict on any tool. On the command line, the error gives the
-  positions of the refused entries, not their values; the TUI and the dashboard
-  still show the value when a reload fails (#352).
+  started without a verdict on any tool. The error gives the positions of the
+  refused entries, not their values, on the command line and when the TUI or the
+  dashboard reloads the configuration.
 
   **Upgrading:** a configuration that holds such a key no longer loads, in any
   mode, also with `enabled = false`. Every such key has to change or leave the

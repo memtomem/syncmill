@@ -189,6 +189,7 @@ from syncmill.teamfile import (
     set_rooms_enabled,
     toml_path,
     validate_team_save,
+    validation_lines,
 )
 from syncmill.terminal import (
     echo,
@@ -279,20 +280,6 @@ def _error_chain(exc: BaseException) -> list[BaseException] | None:
     return found
 
 
-def _validation_lines(error: ValidationError) -> list[str]:
-    """A pydantic report, rebuilt line by line. Its own text keeps an LF from a
-    dict key (in the location) or from a validator's message as is."""
-    count = error.error_count()
-    plural = "" if count == 1 else "s"
-    lines = [f"{count} validation error{plural} for {printable_name(error.title)}"]
-    for item in error.errors(include_url=False):
-        location = ".".join(str(part) for part in item["loc"])
-        if location:
-            lines.append(printable_name(location))
-        lines.append("  " + printable_name(f"{item['msg']} [type={item['type']}]"))
-    return lines
-
-
 def _output_lines(output: str) -> list[str]:
     """A command's output as a labelled block: every line carries the same
     prefix, so a line inside it never looks like one of syncmill's own."""
@@ -315,7 +302,7 @@ def _error_text(exc: click.ClickException) -> str:
     for cause in _error_chain(exc) or ():
         output = getattr(cause, "command_output", None)
         if isinstance(cause, ValidationError):
-            body, lines = str(cause), _validation_lines(cause)
+            body, lines = str(cause), validation_lines(cause)
         elif isinstance(output, str) and output:
             body, lines = output, _output_lines(output)
         else:
