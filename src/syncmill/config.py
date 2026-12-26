@@ -179,6 +179,31 @@ class WorkflowConfig(BaseModel):
     max_changed_files: int = Field(default=512, ge=1, le=10000)
 
 
+class CheckConfig(BaseModel):
+    """``syncmill check``: old and new version side by side.
+
+    Every limit here bounds paid agent calls or machine time, so a misspelled
+    key must fail instead of leaving the default in force.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Parent of the check directories: both installed versions, prompts, answers
+    # and the report. Outside any repository, so no project instructions reach
+    # the agents that work there.
+    root: str = Field(default="~/.syncmill/checks", min_length=1)
+    max_tasks: int = Field(default=8, ge=1, le=32)
+    max_parallel: int = Field(default=4, ge=1, le=16)
+    hunt_timeout_seconds: int = Field(default=20 * 60, ge=30, le=4 * 60 * 60)
+    judge_timeout_seconds: int = Field(default=10 * 60, ge=30, le=4 * 60 * 60)
+    # None: an agent other than the one that found the difference, in priority
+    # order. A name here is used for every judgement.
+    judge_agent: str | None = None
+    max_judged: int = Field(default=40, ge=1, le=400)
+    replay_runs: int = Field(default=3, ge=2, le=10)
+    replay_jobs: int = Field(default=4, ge=1, le=64)
+
+
 class RoomsConfig(BaseModel):
     """Durable, human-gated multi-agent comparison rooms.
 
@@ -1058,6 +1083,7 @@ class SyncmillConfig(BaseSettings):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     runs: RunsConfig = Field(default_factory=RunsConfig)
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
+    check: CheckConfig = Field(default_factory=CheckConfig)
     rooms: RoomsConfig = Field(default_factory=RoomsConfig)
     conversations: ConversationConfig = Field(default_factory=ConversationConfig)
     selection: SelectionConfig = Field(default_factory=SelectionConfig)

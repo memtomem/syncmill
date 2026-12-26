@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import os
@@ -62,6 +63,9 @@ from syncmill.board import (
     render_item,
     select_lessons,
 )
+from syncmill import check as change_check
+from syncmill.check_env import prepare_change, prepare_packages
+from syncmill.check_model import CheckError, CheckReport, Pair
 from syncmill.config import SyncmillConfig, apply_team, resolve_goal_team
 from syncmill.dashboard import DEFAULT_REFRESH_SECONDS, run_dashboard
 from syncmill.git_env import isolated_git_env
@@ -7178,3 +7182,282 @@ def dashboard(refresh: float):
         run_dashboard(bd, refresh_seconds=refresh, config=config, toml_path=toml_path())
     finally:
         bd.close()
+
+
+@cli.group("check")
+def check_group():
+    """Compare an old and a new version: what broke that nobody announced?
+
+    Both versions are installed side by side and the same scripts run on each,
+    in a sandbox without network. Scanners and agents write the scripts; only a
+    difference that reproduces here is reported, with its script and both
+    outputs.
+
+    Exit code: 0 no accidental break found, 1 breaks found, 2 not finished.
+    """
+
+
+class _CheckFailed(click.ClickException):
+    """Exit code 1 means "breaks found" here, so a failure must not use it."""
+
+    exit_code = 2
+
+
+@contextlib.contextmanager
+def _check_errors(root: list[Path]) -> Iterator[None]:
+    """Every way a check can stop early leaves with exit code 2 and, once there
+    is a check directory (``root`` is filled then), says how to go on."""
+
+    def failed(message: str) -> _CheckFailed:
+        if root and (root[0] / "check.json").exists() and (root[0] / "old").is_dir():
+            _say_how_to_go_on(root[0])
+        return _CheckFailed(message)
+
+    try:
+        yield
+    except (KeyboardInterrupt, click.Abort) as exc:
+        raise failed("interrupted") from exc
+    except click.UsageError:
+        raise  # already exit code 2
+    except click.ClickException as exc:
+        raise _CheckFailed(exc.message) from exc
+    except (
+        CheckError, ArtifactError, WorkspaceError, ProjectError, ValidationError, OSError,
+        ValueError, RuntimeError, subprocess.SubprocessError,
+    ) as exc:
+        raise failed(str(exc)) from exc
+    finally:
+        close_event_loop()
+
+
+def _with_check_result_options(command):
+    for option in reversed(_CHECK_RESULT_OPTIONS):
+        command = option(command)
+    return command
+
+
+def _check_options(command):
+    """The options every ``check`` command that prepares two versions takes."""
+    return click.option(
+        "--tasks-only", is_flag=True,
+        help="Write the prompts for the hunting agents and stop; `check finish` goes on "
+        "from the answers.",
+    )(_with_check_result_options(command))
+
+
+_CHECK_RESULT_OPTIONS = (
+    click.option(
+        "--agent", "-a", "agent_ids", multiple=True, metavar="AGENT",
+        help="Agent to use, repeatable (default: every enabled agent, by priority). "
+        "`none` runs the scanners only.",
+    ),
+    click.option("--json", "as_json", is_flag=True, help="Print the report as JSON."),
+    click.option(
+        "--output", type=click.Path(dir_okay=False, path_type=Path),
+        help="Also write the report to this new file, as Markdown, or as JSON with --json "
+        "or a .json name.",
+    ),
+    click.option(
+        "--keep", is_flag=True,
+        help="Keep both installed versions in the check directory, to run the scripts again.",
+    ),
+)
+
+
+def _check_agents(config: SyncmillConfig, agent_ids: tuple[str, ...]) -> tuple:
+    """The chosen agents in order; empty for ``--agent none``."""
+    if "none" in agent_ids:
+        if len(agent_ids) > 1:
+            raise click.UsageError("--agent none cannot be combined with another agent")
+        return ()
+    unknown = [a for a in agent_ids if a not in _AGENT_CONSTRUCTORS]
+    if unknown:
+        raise click.UsageError(
+            f"unknown agent: {', '.join(unknown)}. "
+            f"Valid: {', '.join(sorted(_AGENT_CONSTRUCTORS))}, none"
+        )
+    if agent_ids:
+        config = config.model_copy(update={"agent_priority": list(dict.fromkeys(agent_ids))})
+    agents = tuple(AgentRegistry(config).available())
+    enabled = {agent.agent_id for agent in agents}
+    disabled = [a for a in agent_ids if a not in enabled]
+    if disabled:
+        raise click.UsageError(f"disabled in the configuration: {', '.join(disabled)}")
+    if not agents:
+        raise click.UsageError("no agent is enabled; use --agent none for the scanners alone")
+    return agents
+
+
+def _check_say(message: str) -> None:
+    secho(f"[syncmill] {message}", err=True, dim=True)
+
+
+def _say_how_to_go_on(root: Path) -> None:
+    _check_say("To complete what is missing: " + printable_command("syncmill", "check", "finish", args=[root]))
+
+
+def _check_output(output: Path | None) -> None:
+    """Before any work: a check can take an hour, its report must have a place."""
+    if output is None:
+        return
+    if output.exists() or output.is_symlink():
+        raise click.UsageError(f"--output: {output} already exists")
+    if not output.absolute().parent.is_dir():
+        raise click.UsageError(f"--output: {output.absolute().parent} is not a directory")
+
+
+def _show_check_report(
+    root: Path, report: CheckReport, *, as_json: bool, output: Path | None
+) -> None:
+    document = terminal_json(change_check.report_dict(report))
+    if output is not None:
+        wants_json = as_json or output.suffix.lower() == ".json"
+        text = document + "\n" if wants_json else change_check.render(report)
+        _write_exclusive(output, text.encode("utf-8", errors="replace"))
+    echo(document if as_json else change_check.render(report, markdown=False), nl=as_json)
+    _check_say(f"Report, scripts, prompts and answers: {root}")
+    if report.answer == "incomplete":
+        _say_how_to_go_on(root)
+    sys.exit(change_check.EXIT_CODES[report.answer])
+
+
+def _run_check(
+    config: SyncmillConfig,
+    name: str,
+    prepare: Callable[[Path, object], tuple[Pair, list[str]]],
+    *,
+    agent_ids: tuple[str, ...],
+    tasks_only: bool,
+    as_json: bool,
+    output: Path | None,
+    keep: bool,
+    root_seen: list[Path],
+) -> None:
+    _check_output(output)
+    if tasks_only and agent_ids:
+        raise click.UsageError(
+            "--tasks-only asks no agent; give --agent to `check finish` instead"
+        )
+    agents = () if tasks_only else _check_agents(config, agent_ids)
+    mode = "manual" if tasks_only else "agents" if agents else "scanners"
+    options = change_check.Options(config.check, mode, agents, keep, _check_say)
+    tools = change_check.default_tools()
+    root = change_check.new_check_dir(config.check.root, name)
+    root_seen.append(root)
+    _check_say(f"Installing both versions in {root}")
+    pair, notes = prepare(root, tools.sandbox)
+    report = change_check.start(pair, options, tools, notes=notes)
+    if report is None:
+        echo(f"Prompts: {root / 'tasks'}")
+        echo(f"Write the answer to tasks/NN.md as {root / 'answers'}/NN.json, then run:")
+        echo("  " + printable_command("syncmill", "check", "finish", args=[root]))
+        return
+    _show_check_report(root, report, as_json=as_json, output=output)
+
+
+@check_group.command("package")
+@click.argument("name")
+@click.argument("old")
+@click.argument("new")
+@_check_options
+def check_package(name: str, old: str, new: str, **choices) -> None:
+    """Compare two releases of a Python package, OLD and NEW, from PyPI."""
+    seen: list[Path] = []
+    with _check_errors(seen):
+        _run_check(
+            _load_config(), f"{name}-{old}-{new}",
+            lambda root, sandbox: (prepare_packages(name, old, new, root, sandbox=sandbox), []),
+            root_seen=seen, **choices,
+        )
+
+
+@check_group.command("change")
+@click.option("--base", default="HEAD", show_default=True, metavar="REF", help="The old side.")
+@click.option(
+    "--head", default=None, metavar="REF",
+    help="The new side (default: the working tree, untracked files included).",
+)
+@click.option(
+    "--repo", default=".", type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Repository to check (default: current directory). It is only read.",
+)
+@click.option(
+    "--setup", multiple=True, metavar="CMD",
+    help="Command that prepares an exported tree, repeatable; runs in each version's own copy.",
+)
+@_check_options
+def check_change(
+    base: str, head: str | None, repo: Path, setup: tuple[str, ...], **choices
+) -> None:
+    """Compare two states of a Git repository (default: working tree with HEAD)."""
+    seen: list[Path] = []
+    with _check_errors(seen):
+        top = git_root(repo.resolve())
+        _run_check(
+            _load_run_config(str(top)), top.name,
+            lambda root, sandbox: (
+                prepare_change(top, base, head, root, sandbox=sandbox, setup=list(setup)), [],
+            ),
+            root_seen=seen, **choices,
+        )
+
+
+@check_group.command("run")
+@click.argument("run_id")
+@click.option(
+    "--repo", default=".", type=click.Path(path_type=Path), help=_PROJECT_REPO_HELP
+)
+@click.option(
+    "--setup", multiple=True, metavar="CMD",
+    help="Command that prepares an exported tree, repeatable; runs in each version's own copy.",
+)
+@_check_options
+def check_run(run_id: str, repo: Path, setup: tuple[str, ...], **choices) -> None:
+    """Compare the source with a retained run's patch applied, before `apply`."""
+    seen: list[Path] = []
+    with _check_errors(seen):
+        _, config, store = _project_artifacts(repo)
+        manifest = store.validate_applicable(run_id).manifest
+        patch = store.patch(run_id)
+        source = Path(manifest["repo_root"])
+
+        def prepare(root: Path, sandbox) -> tuple[Pair, list[str]]:
+            clone, base, head, notes = change_check.run_commits(
+                source, manifest["source_fingerprint"], patch, root
+            )
+            pair = prepare_change(clone, base, head, root, sandbox=sandbox, setup=list(setup))
+            return dataclasses.replace(
+                pair,
+                old=dataclasses.replace(pair.old, version="source"),
+                new=dataclasses.replace(pair.new, version=f"run {run_id[:8]}"),
+            ), notes
+
+        _run_check(config, f"{source.name}-{run_id[:8]}", prepare, root_seen=seen, **choices)
+
+
+@check_group.command("finish")
+@click.argument("check_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@_with_check_result_options
+def check_finish(
+    check_dir: Path, agent_ids: tuple[str, ...], as_json: bool, output: Path | None, keep: bool
+) -> None:
+    """Go on with a check: collect the answers, replay, judge and report.
+
+    An unfinished check asks its missing questions again. After --tasks-only no
+    agent is asked unless --agent names one; prompts for the judgement are then
+    written next to the others, and a second `finish` reads those answers.
+    """
+    seen: list[Path] = []
+    with _check_errors(seen):
+        _check_output(output)
+        root = check_dir.resolve()
+        stored = change_check.stored_mode(root)
+        seen.append(root)
+        config = _load_config()
+        agents = (
+            _check_agents(config, agent_ids) if agent_ids or stored == "agents" else ()
+        )
+        mode = "agents" if agents else "scanners" if stored == "scanners" else "manual"
+        options = change_check.Options(config.check, mode, agents, keep, _check_say)
+        report = change_check.finish(root, options, change_check.default_tools())
+        _show_check_report(root, report, as_json=as_json, output=output)
