@@ -170,6 +170,11 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `syncmill apply` no longer treats the source as untouched when `git apply`
+  fails partway, for example on a Git LFS file whose content is missing or on a
+  full disk (#335). It now checks the source: if it changed, the run needs
+  recovery instead of staying `pending`, and the error names the
+  `syncmill recover` command.
 - `candidate_tools` under `[integration.toolgraph]` no longer accepts a key with
   a colon inside a name, such as `a::x:y` or `a:::b`
   (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.

@@ -13,12 +13,13 @@ can use it without an import cycle.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TypeVar
 
 E = TypeVar("E", bound=BaseException)
 
 
-def command_error(error_type: type[E], head: str, output: str) -> E:
+def command_error(error_type: Callable[[str], E], head: str, output: str) -> E:
     """``error_type("<head>:\\n<output>")``, kept as ``command_output``; for
     output of one line ``error_type("<head>: <output>")``; ``error_type(head)``
     when the output is blank."""
