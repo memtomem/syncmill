@@ -2283,7 +2283,10 @@ def workflow_cancel(workflow_id: str, repo: str | None, force: bool) -> None:
                 raise click.ClickException(
                     f"workflow cancellation recorded, but process control failed: {exc}"
                 ) from exc
-            echo(f"Cancellation requested for {_shown(record.workflow_id)}.")
+            echo(
+                f"Cancellation requested for {_shown(record.workflow_id)}; "
+                "inspect it with `syncmill workflow status`."
+            )
         else:
             echo(f"Cancelled {record.workflow_id}.")
     except WorkflowError as exc:

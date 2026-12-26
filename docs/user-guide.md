@@ -614,6 +614,13 @@ syncmill workflow cancel <workflow-id> --force   # after the 10-second grace
 syncmill workflow prune --dry-run
 ```
 
+If you stop a workflow (Ctrl-C, `workflow cancel` or the TUI) while agents are
+running or before their results are saved, SyncMill keeps the workspace with
+their edits, and `workflow status` names its path. It stays until you delete it:
+`syncmill recover --list` shows its name and `syncmill recover --discard
+<workspace>` deletes it. After `--force`, copy what you need at once: a later run
+may delete the workspace.
+
 ### Reviewed plan documents
 
 A plan does not have to come from the planner. It can be a JSON document you

@@ -594,6 +594,12 @@ syncmill workflow cancel <workflow-id> --force   # 10초 유예 뒤 강제 중�
 syncmill workflow prune --dry-run
 ```
 
+에이전트가 실행 중이거나 결과가 저장되기 전에 워크플로우를 중단하면(Ctrl-C,
+`workflow cancel`, TUI) SyncMill은 편집 내용이 든 작업 공간을 남기고, `workflow status`가
+그 경로를 보여 줍니다. 직접 지울 때까지 남아 있습니다. `syncmill recover --list`로 이름을
+확인하고 `syncmill recover --discard <workspace>`로 지우세요. `--force` 뒤에는 필요한 파일을
+바로 복사하세요. 이후 실행이 작업 공간을 지울 수 있습니다.
+
 ### 검토한 계획 문서
 
 계획이 꼭 planner에서 나올 필요는 없습니다. 직접 쓰거나 고치거나 export한 JSON

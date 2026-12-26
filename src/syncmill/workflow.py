@@ -1496,9 +1496,12 @@ class WorkflowStore:
                     f"workflow {workflow_id} has corrupt durable state"
                 ) from exc
             if lease_id is not None and row["state"] == "cancelling":
+                # A callback that cancels the run itself may say more, such as
+                # where the workspace was kept.
+                if state != "cancelled" or not manifest.get("error"):
+                    manifest["error"] = "cancelled by operator"
                 state = "cancelled"
                 manifest["finished_at"] = _now()
-                manifest["error"] = "cancelled by operator"
             if state in _TERMINAL_STATES or state == "recovery_required":
                 clear_lease = True
             updated = _now()
@@ -3411,6 +3414,8 @@ class WorkflowCoordinator:
                 causal_ids[node.id] = checkpoint_id
         snapshot: RepositorySnapshot | None = None
         pool: WorktreePool | None = None
+        # Whether agents were started whose results are not all recorded yet.
+        batch_unsaved = False
         # Wrapped around EVERYTHING after the claim: the snapshot capture and
         # especially the provider fan-out are long stretches with no SQLite
         # write to carry a beat, and an unbeaten claim reads as abandoned. The
@@ -3597,6 +3602,7 @@ class WorkflowCoordinator:
                 }
                 started_at: list[float | None] = [None] * len(batch)
                 fanout_start = time()
+                batch_unsaved = True
                 with workflow_worker_scope(max_output_bytes), stream_to(log_sink):
                     results = run_async(
                         aexecute_each(
@@ -3874,6 +3880,7 @@ class WorkflowCoordinator:
 
                     with _keep_workspace_unless_saved(pool, node.id):
                         self.store.mutate(workflow_id, finish_node, lease_id=lease_id)
+                batch_unsaved = False
         except BaseException as exc:
             if isinstance(exc, WorkflowLeaseLost):
                 # This run no longer owns the workflow: an operator cancelled
@@ -3884,10 +3891,20 @@ class WorkflowCoordinator:
                 if current.state == "cancelled":
                     return current
                 raise
+            cancel_error = "cancelled by operator"
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 error = "workflow interrupted by operator"
+                if pool is not None and batch_unsaved:
+                    # Before any database write: that can fail, or be
+                    # interrupted again, and the cleanup below would then
+                    # delete the only copy of the work.
+                    kept = _retain_for_recovery(pool)
+                    error = f"{error}; {kept}"
+                    cancel_error = f"{cancel_error}; {kept}"
             else:
                 error = f"workflow crashed: {type(exc).__name__}: {exc}"[:1000]
+                # It can name a workspace an earlier failure kept.
+                cancel_error = f"{cancel_error}; {error}"
 
             def recover(
                 manifest: dict[str, Any], state: str
@@ -3897,6 +3914,9 @@ class WorkflowCoordinator:
                 for node_state in manifest["nodes"].values():
                     if node_state["state"] == "running":
                         node_state["state"] = "interrupted"
+                if state == "cancelling":
+                    manifest["error"] = cancel_error
+                    return manifest, "cancelled"
                 manifest["error"] = error
                 return manifest, "recovery_required"
 
