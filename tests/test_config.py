@@ -982,7 +982,10 @@ def test_toolgraph_strict_rejects_hollow_config(toolgraph, report):
 
 @pytest.mark.parametrize(
     "bad_tool",
-    ["--out", "-x", "", "alpha::read extra", "alpha::re\tad", "read", "a::b::c", "::read", "alpha::"],
+    [
+        "--out", "-x", "-alpha::read", "", "alpha::read extra", "alpha::re\tad",
+        "alpha::re\u00a0ad", "alpha::read\n", "read", "a::b::c", "::read", "alpha::",
+    ],
 )
 def test_toolgraph_candidate_tool_shape_is_validated_in_every_mode(bad_tool):
     # ADVISORY mode splices candidate_tools verbatim into the toolgraph argv,
@@ -999,6 +1002,44 @@ def test_toolgraph_candidate_tool_shape_is_validated_in_every_mode(bad_tool):
                 }
             }
         )
+
+
+@pytest.mark.parametrize("bad_tool", ["alpha::x:y", "x:y::read", "alpha:::read"])
+@pytest.mark.parametrize(
+    "mode", [{"enabled": False}, {"mode": "advisory"}, {"mode": "strict"}]
+)
+def test_toolgraph_candidate_tool_refuses_a_colon_inside_a_name(bad_tool, mode):
+    # toolgraph refuses the whole request for one such key, which strict mode
+    # reads as "unavailable": under unavailable_policy = "warn" the run would
+    # start without a verdict on any tool.
+    toolgraph = {
+        "enabled": True,
+        "agent_map": {"codex": "codex"},
+        "candidate_tools": ["alpha::read", bad_tool],
+        **mode,
+    }
+    with pytest.raises(ValidationError, match=r"no other colon.*at index 1 "):
+        SyncmillConfig(
+            integration={"report": {"enabled": True}, "toolgraph": toolgraph}
+        )
+
+
+def test_toolgraph_candidate_tool_error_names_the_position_not_the_value():
+    with pytest.raises(ValidationError) as caught:
+        SyncmillConfig(
+            integration={
+                "toolgraph": {
+                    "candidate_tools": [
+                        "alpha::https://user:planted@host",
+                        "alpha::read",
+                        "--planted",
+                    ]
+                }
+            }
+        )
+    [error] = caught.value.errors()
+    assert "at index 0, 2 " in error["msg"]
+    assert "planted" not in error["msg"]
 
 
 def test_toolgraph_advisory_accepts_qualified_candidate_tools():

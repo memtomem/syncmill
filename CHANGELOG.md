@@ -177,6 +177,26 @@ All notable changes to SyncMill are documented here.
   still running, and `syncmill workflow status` names its path. It stays until
   you delete it with `syncmill recover --discard`. A forced stop
   (`workflow cancel --force`) still keeps nothing safe from cleanup.
+- `syncmill apply` no longer treats the source as untouched when `git apply`
+  fails partway, for example on a Git LFS file whose content is missing or on a
+  full disk (#335). It now checks the source: if it changed, the run needs
+  recovery instead of staying `pending`, and the error names the
+  `syncmill recover` command.
+- `candidate_tools` under `[integration.toolgraph]` no longer accepts a key with
+  a colon inside a name, such as `a::x:y` or `a:::b`
+  (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.
+  With `control_plan_enabled = true`, Toolgraph refuses the whole control plan
+  for one such key, so in strict mode with `unavailable_policy = "warn"` the run
+  started without a verdict on any tool. On the command line, the error gives the
+  positions of the refused entries, not their values; the TUI and the dashboard
+  still show the value when a reload fails (#352).
+
+  **Upgrading:** a configuration that holds such a key no longer loads, in any
+  mode, also with `enabled = false`. Every such key has to change or leave the
+  list, and a tool that leaves it is no longer checked. To Toolgraph a renamed
+  tool is a different tool, and no grant or policy moves with it; its README and
+  changelog say what a rename needs. While the control plan is on, a workflow
+  planned with other keys has to be planned again.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the
   workspace, and the error names its path.

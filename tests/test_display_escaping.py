@@ -690,6 +690,18 @@ def test_a_validation_report_keeps_its_lines_but_not_an_lf_in_a_key(monkeypatch)
     assert len(lines) == 4
 
 
+def test_a_refused_candidate_tool_is_reported_by_position_only(monkeypatch):
+    monkeypatch.setenv(
+        "SYNCMILL_INTEGRATION__TOOLGRAPH__CANDIDATE_TOOLS",
+        json.dumps(["alpha::read", "alpha::https://user:planted@host"]),
+    )
+    res = CliRunner().invoke(cli, ["team", "list"])
+    assert res.exit_code == 1, res.output
+    assert "integration.toolgraph.candidate_tools" in res.output
+    assert "invalid at index 1 " in res.output
+    assert "planted" not in res.output
+
+
 def test_a_validation_report_escapes_a_validator_message():
     from pydantic import BaseModel, ValidationError, model_validator
 
