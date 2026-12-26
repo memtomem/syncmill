@@ -56,6 +56,12 @@ keep_last = 50
 # Native declarative workflows. Planning is read-only and never starts the DAG;
 # `syncmill workflow run <id>` is the separate execution approval. Provider
 # output is strict JSON data, not a Python/shell script.
+[check]                    # `syncmill check`: old and new code side by side
+max_tasks = 8              # hunting prompts per check; each is one agent call
+max_parallel = 4           # agent calls at a time
+max_judged = 40            # differences sent to the judge
+# judge_agent = "codex"    # default: another agent than the one that found it
+
 [workflow]
 planner_agent = "claude"  # claude or codex
 max_parallel = 4

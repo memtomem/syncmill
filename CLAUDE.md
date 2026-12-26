@@ -72,6 +72,7 @@ uv run syncmill report list
 uv run syncmill report show <run_id>  # read-only viewers; work while recording is off
 SYNCMILL_INTEGRATION__TRACE__ENABLED=true uv run syncmill run "<prompt>"   # also export an OTLP-JSON trace to ~/.syncmill/runs/{run_id}/trace.otlp.json (S3′; default off; tracegraph ingests it as-is)
 SYNCMILL_INTEGRATION__TOOLGRAPH__ENABLED=true uv run syncmill run "<prompt>"   # also run advisory `toolgraph preflight` once for the lead agent, recording the verdict in the envelope preflight block (S5; default off; needs the toolgraph CLI)
+uv run syncmill check change [--base REF --head REF] | package NAME OLD NEW | run RUN_ID | finish DIR   # old vs new code in a sandbox (check*.py): what broke that nobody announced; exit 0 none found / 1 breaks / 2 not finished; --agent none = scanners only; --tasks-only writes prompts, `finish` reads answers
 uv run syncmill agents               # list registered agents in priority order
 uv run syncmill status               # check the selected memory backend
 uv run syncmill serve                # read-only MCP gateway over `shared` (stdio; --http/--host/--port)
@@ -219,6 +220,17 @@ Rules that must hold:
 - **Isolation.** `search_shared` passes `namespace="shared"` and filters rows; `get_shared` returns `not_found` for a chunk outside `shared` (the store's `get` is not namespace-scoped) and for a malformed id, without degrading; `shared_stats` reports the `shared` count alone.
 - **Board tools** are always registered: `_BOARD_DISABLED` when no board, `_BOARD_UNAVAILABLE: <error>` when it failed to open or a read raises `BoardError`. `board_list` clamps `limit` to `[1, 200]`, returns newest first via `Board.list_recent`, and answers an unknown `state` as a client argument error. `shared_search` clamps `top_k` to `[1, 50]`.
 - **Transport.** Under stdio, stdout is the JSON-RPC channel — every human-facing line goes to stderr. `serve` never uses `run_async`; memory is closed with `anyio.run(memory.close)`. `--http` defaults to loopback, warns on a non-loopback host, and has no auth.
+
+### Change checker (`check*.py`)
+
+`syncmill check` runs an old and a new version of the same Python code side by side and reports what the new one breaks that nobody announced. Not a strategy, not a gate, and it uses no memory. Full design: [docs/architecture/check.md](docs/architecture/check.md) — read it before changing any `check*.py` module, the prompts in `check_hunt.py`, or the exit codes.
+
+Rules that must hold:
+
+- **A claim is never evidence; absence is never proof.** Agents and scanners only propose scripts. A finding is a script that works on old and differs on new on every replay. Reports say what was tried, never "safe".
+- **Hunting and judging are separate prompts.** Hunters report everything; the judge never sees their confidence. `intended` needs a quotation that a program finds, otherwise `unclear`. Only `accidental` with severity above 0 gives exit code 1; every error is 2.
+- **Strangers' code runs only through `check_sandbox`** (no network, no home, one writable directory), builds included; no sandbox, no check. The user's checkout is only read. Text from the compared code is fenced as data.
+- Tests are hermetic: fake agents and fake preparation; the sandbox tests use harmless local scripts.
 
 ### Live tmux monitor (`monitor.py`)
 

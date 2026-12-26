@@ -764,6 +764,44 @@ Runs 탭에서 확인하세요. `room round --detach`도 worker가 room을 잡�
 보여 줍니다. 로그는 실행마다 `<runs root>/<project id>/rooms/worker-logs/` 아래에 하나씩 생기며, 최근 20개를
 남기고 아직 실행 중인 worker의 로그는 지우지 않습니다.
 
+### `check` — 이 변경이 무엇을 망가뜨리나요?
+
+```bash
+syncmill check change                          # 지금 작업 트리와 HEAD 비교
+syncmill check change --base main --head topic # 두 Git 상태 비교
+syncmill check run <run-id>                    # `apply` 전에 보관된 결과 확인
+syncmill check package pyyaml 6.0.3 6.0.4      # PyPI 릴리스 두 개 비교
+```
+
+`check`는 이전 버전과 새 버전을 나란히 설치하고, 같은 작은 스크립트를 양쪽에서
+실행합니다. 스캐너는 사라진 이름, 인자, 동작을 찾습니다. 에이전트는 변경 내용을 읽고
+사용자가 겪을 만한 상황을 스크립트로 씁니다. 모든 스크립트는 네트워크와 홈 디렉터리가
+막힌 샌드박스에서 다시 실행하며, 매번 똑같이 나타나는 차이만 인정합니다. 그다음 다른
+판단 단계가 실수와 미리 알린 변경을 구분합니다. 에이전트가 둘 이상이면 찾은 에이전트가
+아닌 다른 에이전트가 판단합니다.
+
+보고서는 결론부터 보여 줍니다. 문제마다 스크립트와 양쪽 출력을 싣고, 무엇을 시험했고
+무엇을 시험하지 못했는지도 적습니다. "문제를 찾지 못함"은 시험한 범위에 대한 말이며
+안전하다는 증명이 아닙니다.
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 의도하지 않은 문제를 찾지 못함 |
+| 1 | 문제가 하나 이상 있음 |
+| 2 | 끝내지 못함. 이어서 하는 방법을 메시지로 알려 줌 |
+
+- `--agent claude`로 에이전트를 고릅니다(여러 번 쓸 수 있음). `--agent none`은 스캐너만
+  실행하므로 에이전트를 호출하지 않습니다.
+- `--tasks-only`는 프롬프트만 만들고 멈춥니다. 직접 답하거나 열려 있는 Claude Code
+  세션에서 답한 뒤 `syncmill check finish <check-dir>`를 실행하세요.
+- `--setup "CMD"`는 내보낸 트리를 준비하는 명령입니다(`change`, `run`).
+- `--json`, `--output FILE`, `--keep`으로 보고서와 작업 디렉터리를 조절합니다.
+
+기본 설정에서는 에이전트를 찾기에 최대 8번, 판단에 추가로 호출합니다. 한도는
+`syncmill.toml`의 `[check]`에서 바꿉니다. Python 코드만 비교하며
+[uv](https://docs.astral.sh/uv/)가 필요하고, Linux에서는 bubblewrap도 필요합니다
+(`apt install bubblewrap`).
+
 ### `agents` — 에이전트 목록 보기
 
 ```bash

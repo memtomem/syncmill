@@ -6,6 +6,16 @@ All notable changes to SyncMill are documented here.
 
 ### Added
 
+- `syncmill check` compares an old and a new version of the same code and
+  reports what the new one breaks that nobody announced. `check package NAME
+  OLD NEW` takes two releases from PyPI, `check change` two states of a
+  repository (default: the working tree against `HEAD`), and `check run
+  RUN_ID` a retained run before `apply`. Scanners and agents write small
+  scripts; every script runs on both versions in a sandbox without network,
+  and only a difference that reproduces is reported, with the script and both
+  outputs. A separate judgement separates accidents from announced changes.
+  Exit codes: 0 no accidental break found, 1 breaks, 2 not finished. Python
+  code only; it needs `uv`, and bubblewrap on Linux.
 - `run`, `continue` and `start`'s single-agent run now say what is happening
   (#171). With the `route` and `pipeline` strategies a line on stderr names
   each agent as it starts, with its time limit, and an agent skipped because

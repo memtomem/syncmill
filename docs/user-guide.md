@@ -800,6 +800,43 @@ last lines of its log. Each launch gets its own log under
 `<runs root>/<project id>/rooms/worker-logs/`; the newest 20 are kept, and the log of a
 worker that is still running is never removed.
 
+### `check` — what does a change break?
+
+```bash
+syncmill check change                          # your working tree against HEAD
+syncmill check change --base main --head topic # two Git states
+syncmill check run <run-id>                    # a retained run, before `apply`
+syncmill check package pyyaml 6.0.3 6.0.4      # two releases from PyPI
+```
+
+`check` installs the old and the new version side by side and runs the same small
+scripts on both. Scanners look for names, arguments and behaviour that got lost. Your
+agents read the change and write scripts for what a user might hit. Each script runs
+again here, in a sandbox without network and without your home directory, and only a
+difference that shows up every time counts. A second judgement, by another agent when
+you have one, separates accidents from changes the author announced.
+
+The report starts with the answer. For each break it gives the script and both outputs.
+Then it lists what was tried and what was not. "No break found" describes what was
+tried; it is not a proof.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No accidental break found |
+| 1 | At least one break |
+| 2 | Not finished; the message says how to go on |
+
+- `--agent claude` picks an agent (repeatable). `--agent none` runs the scanners alone
+  and costs no agent calls.
+- `--tasks-only` writes the prompts and stops. Answer them yourself or in an open
+  Claude Code session, then run `syncmill check finish <check-dir>`.
+- `--setup "CMD"` prepares an exported tree (`change` and `run`).
+- `--json`, `--output FILE` and `--keep` control the report and the check directory.
+
+A default check makes up to 8 hunting calls plus the judging calls; `[check]` in
+`syncmill.toml` sets the limits. It compares Python code. It needs
+[uv](https://docs.astral.sh/uv/) and, on Linux, bubblewrap (`apt install bubblewrap`).
+
 ### `agents` — list registered agents
 
 ```bash
