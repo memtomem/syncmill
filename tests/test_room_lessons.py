@@ -601,6 +601,9 @@ def _round_cli(monkeypatch, tmp_path, config, *, history=False, room_prompt="cre
             captured["history_kwargs"] = kwargs
             return history
 
+        def kept_checkouts(self, room_id):
+            return []
+
         def run_round(self, room_id, prompt, **kwargs):
             captured["lessons"] = kwargs.get("lessons")
             return {"state": "awaiting_decision"}
@@ -787,6 +790,9 @@ def test_start_compare_shows_and_sends_the_lessons(monkeypatch, git_repo, tmp_pa
 
         def resumes_with_lesson_history(self, room_id, **kwargs):
             return False
+
+        def kept_checkouts(self, room_id):
+            return []
 
         def run_round(self, room_id, prompt, lessons=()):
             state["lessons"] = lessons

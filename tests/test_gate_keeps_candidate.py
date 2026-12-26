@@ -7,6 +7,9 @@ the order of capture and gate, which a stubbed capture cannot show.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -19,11 +22,14 @@ from syncmill.rooms import RoomCoordinator, RoomError
 from syncmill.strategies import _make_strategy
 from syncmill.strategies.base import _collect_files_changed, _gate_accepts, _select_winner
 from syncmill.supervisor import Supervisor
+import syncmill.worktree as worktree_module
 from syncmill.worktree import (
     PatchCaptureError,
     WorkspaceError,
     Worktree,
     capture_changes,
+    keep_checkout_copy,
+    kept_checkouts,
     rebuild_worktree,
     trusted_admin_dir,
 )
@@ -388,6 +394,30 @@ def test_room_failed_rebuild_freezes_the_room_instead_of_reusing_the_tree(
         coordinator.close()
 
 
+def test_room_does_not_rebuild_a_worktree_its_gate_left_unreadable(git_repo, tmp_path):
+    # A repository without a commit cannot be recorded in a patch, so after this
+    # gate the worktree cannot be compared with the candidate. It is left as it
+    # is: no copy, no rebuild.
+    coordinator = RoomCoordinator(
+        _room_config(tmp_path, ["git init -q unborn"]), git_repo, agents=[_RoundAgent("claude")]
+    )
+    try:
+        room = coordinator.create("go", ["claude"])
+        with pytest.raises(RoomError, match="so it was not rebuilt"):
+            coordinator.run_round(room["id"])
+
+        assert coordinator.store.get_room(room["id"])["state"] == "recovery_required"
+        workspace = coordinator.store.list_workspaces(room["id"])[0]
+        path = Path(workspace["path"])
+        assert (path / "round1.txt").exists()
+        assert (path / "unborn" / ".git").is_dir()
+        assert not (Path(workspace["run_root"]) / "kept").exists()
+        kinds = {event["kind"] for event in coordinator.store.events(room["id"])}
+        assert not kinds & {"workspace.rebuilding", "workspace.rebuilt"}
+    finally:
+        coordinator.close()
+
+
 def test_room_keeps_a_checkout_its_patch_cannot_rebuild(git_repo, tmp_path):
     # A commit inside an embedded repository is only a gitlink in the patch, so
     # the retained checkout holds the only copy of that work.
@@ -452,13 +482,313 @@ def test_rebuild_restores_the_patch_and_drops_everything_else(git_repo, tmp_path
     (worktree.path / "nested").mkdir()
     subprocess.run(["git", "init", "-q"], cwd=worktree.path / "nested", check=True)
 
-    rebuild_worktree(
+    kept = rebuild_worktree(
         git_repo, worktree, patch.encode("utf-8", "surrogateescape"), ["binary.dat", "kept.txt"]
     )
 
     assert capture_changes(worktree.path, base, git_dir=worktree.git_dir).patch == patch
     assert not (worktree.path / "debris.txt").exists()
     assert not (worktree.path / "nested").exists()
+    # Nothing was deleted: it is in the copy, the unborn repository included.
+    assert kept == tmp_path / "kept" / "linked-1"
+    assert (kept / "debris.txt").read_text() == "debris\n"
+    assert (kept / "binary.dat").read_bytes() == bytes(range(256))
+    assert (kept / "nested" / ".git").is_dir()
+
+
+def _git_out(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def _git_ok(cwd: Path, *args: str) -> str:
+    """Git for a test's setup: a command that fails must not pass for the state."""
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
+
+
+def test_the_copy_keeps_links_modes_and_a_nested_history_and_is_no_worktree(
+    git_repo, tmp_path
+):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    work = worktree.path
+    (work / "run.sh").write_text("echo hi\n", encoding="utf-8")
+    (work / "run.sh").chmod(0o755)
+    (work / "frozen.txt").write_text("frozen\n", encoding="utf-8")
+    (work / "frozen.txt").chmod(0o444)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not copied\n", encoding="utf-8")
+    (work / "link").symlink_to(outside)
+    os.mkfifo(work / "pipe")
+    (work / "vendored").mkdir()
+    (work / "vendored" / "x").write_text("the only copy\n", encoding="utf-8")
+    for args in (
+        ["init", "-q"], ["add", "-A"],
+        ["-c", "user.email=t@t.test", "-c", "user.name=T", "commit", "-q", "-m", "inner"],
+    ):
+        subprocess.run(["git", *args], cwd=work / "vendored", check=True, capture_output=True)
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert os.access(kept / "run.sh", os.X_OK)
+    assert stat.S_IMODE((kept / "frozen.txt").stat().st_mode) == 0o444
+    assert (kept / "link").is_symlink() and os.readlink(kept / "link") == str(outside)
+    assert not (kept / "pipe").exists()
+    assert _git_out(kept / "vendored", "log", "--format=%s").stdout.strip() == "inner"
+    assert (kept / "vendored" / "x").read_text() == "the only copy\n"
+    # Its own marker is left out, so the copy binds to no repository: Git there
+    # cannot reach the rebuilt checkout's index.
+    assert not os.path.lexists(kept / ".git")
+    assert _git_out(kept, "rev-parse", "--is-inside-work-tree").returncode != 0
+    listed = _git_out(git_repo, "worktree", "list", "--porcelain").stdout
+    assert str(kept) not in listed
+
+
+def test_a_copy_that_fails_leaves_the_checkout_and_nothing_that_reads_complete(
+    git_repo, tmp_path, monkeypatch
+):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "a.txt").write_text("a\n", encoding="utf-8")
+    (worktree.path / "b.txt").write_text("b\n", encoding="utf-8")
+    real, calls = shutil.copyfileobj, []
+
+    def full_disk(reader, writer, *args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real(reader, writer, *args)
+
+    monkeypatch.setattr(shutil, "copyfileobj", full_disk)
+    with pytest.raises(WorkspaceError, match="was not replaced"):
+        rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert (worktree.path / "a.txt").read_text() == "a\n"
+    assert (worktree.path / "b.txt").read_text() == "b\n"
+    assert kept_checkouts(tmp_path) == []
+    assert list((tmp_path / "kept").iterdir()) == []
+
+
+def test_a_checkout_that_became_a_link_is_not_followed(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret.txt").write_text("secret\n", encoding="utf-8")
+    real = tmp_path / "real"
+    worktree.path.rename(real)
+    worktree.path.symlink_to(elsewhere)
+
+    with pytest.raises(WorkspaceError, match="was not replaced"):
+        keep_checkout_copy(worktree.path, tmp_path / "kept")
+    assert kept_checkouts(tmp_path) == []
+
+
+def test_each_rebuild_gets_its_own_copy_and_a_stale_partial_is_left_alone(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    stale = tmp_path / "kept" / "linked-1.partial"
+    stale.mkdir(parents=True)
+    (stale / "theirs").write_text("another attempt\n", encoding="utf-8")
+    (worktree.path / "one.txt").write_text("one\n", encoding="utf-8")
+    first = rebuild_worktree(git_repo, worktree, b"", [])
+    (worktree.path / "two.txt").write_text("two\n", encoding="utf-8")
+    second = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert [first.name, second.name] == ["linked-2", "linked-3"]
+    assert (first / "one.txt").exists() and (second / "two.txt").exists()
+    assert (stale / "theirs").read_text() == "another attempt\n"
+    assert kept_checkouts(tmp_path) == [first, second]
+
+
+_COMMIT = ["-c", "user.email=t@t.test", "-c", "user.name=T", "commit", "-q", "--allow-empty"]
+
+
+def _refs(repo: Path) -> dict[str, str]:
+    listed = _git_out(repo, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+    return dict(line.split(" ") for line in listed.splitlines())
+
+
+def test_commits_in_the_checkout_do_not_stop_the_rebuild_and_get_no_ref(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    _git_ok(worktree.path, *_COMMIT, "-m", "on the branch")
+    _git_ok(worktree.path, "checkout", "-q", "--detach", base)
+    _git_ok(worktree.path, *_COMMIT, "-m", "detached")
+    _git_ok(git_repo, "branch", "peer", base)
+    (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
+    before = _refs(git_repo)
+    assert before["refs/heads/linked-branch"] != base
+    assert _git_out(worktree.path, "symbolic-ref", "-q", "HEAD").returncode != 0  # detached
+    assert _git_ok(worktree.path, "rev-parse", "HEAD") not in (
+        base, before["refs/heads/linked-branch"],
+    )
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert (kept / "debris.txt").read_text() == "debris\n"
+    assert capture_changes(worktree.path, base, git_dir=worktree.git_dir).patch == ""
+    # The branch starts again at the base; no other ref was made or moved.
+    assert _refs(git_repo) == {**before, "refs/heads/linked-branch": base}
+
+
+def test_a_renamed_branch_does_not_stop_the_rebuild(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    _git_ok(worktree.path, *_COMMIT, "-m", "work")
+    work = _git_ok(worktree.path, "rev-parse", "HEAD")
+    _git_ok(worktree.path, "branch", "-m", "wip")
+    assert _git_ok(worktree.path, "symbolic-ref", "HEAD") == "refs/heads/wip"
+    (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert (kept / "debris.txt").exists()
+    assert capture_changes(worktree.path, base, git_dir=trusted_admin_dir(git_repo, worktree.path)).patch == ""
+    assert _git_ok(git_repo, "rev-parse", "refs/heads/wip") == work
+
+
+def test_an_unborn_head_does_not_stop_the_rebuild(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    _git_ok(worktree.path, "checkout", "-q", "--orphan", "wip")
+    assert _git_ok(worktree.path, "symbolic-ref", "HEAD") == "refs/heads/wip"
+    assert _git_out(worktree.path, "rev-parse", "--verify", "-q", "HEAD").returncode != 0
+    (worktree.path / "debris.txt").write_text("debris\n", encoding="utf-8")
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert (kept / "debris.txt").exists()
+    assert not (worktree.path / "debris.txt").exists()
+
+
+def test_the_checkout_git_file_is_left_out_under_any_name_the_filesystem_gives_it(
+    git_repo, tmp_path
+):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
+    if os.path.lexists(worktree.path / ".GIT"):
+        # Case-insensitive: the one file answers to both names, and is listed
+        # under the name it was last given.
+        os.rename(worktree.path / ".git", worktree.path / ".GIT")
+        assert ".GIT" in os.listdir(worktree.path)
+        expected = ["README.md", "work.txt"]
+    else:
+        # Case-sensitive: .GIT is an ordinary file of the agent's, and is kept.
+        (worktree.path / ".GIT").write_text("an ordinary file\n", encoding="utf-8")
+        expected = [".GIT", "README.md", "work.txt"]
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert sorted(os.listdir(kept)) == expected
+    if ".GIT" in expected:
+        assert (kept / ".GIT").read_text() == "an ordinary file\n"
+    assert _git_out(kept, "rev-parse", "--is-inside-work-tree").returncode != 0
+
+
+@pytest.mark.parametrize("shape", ["directory", "link", "second name"])
+def test_a_git_entry_git_did_not_write_is_not_left_out_and_nothing_is_replaced(
+    git_repo, tmp_path, shape
+):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
+    marker = worktree.path / ".git"
+    if shape == "second name":
+        os.link(marker, worktree.path / "twin")
+    else:
+        marker.rename(tmp_path / "marker")
+        if shape == "directory":
+            marker.mkdir()
+            (marker / "the only copy").write_text("x\n", encoding="utf-8")
+        else:
+            marker.symlink_to(tmp_path / "marker")
+
+    with pytest.raises(WorkspaceError, match="was not replaced.*not the file Git wrote"):
+        keep_checkout_copy(worktree.path, tmp_path / "kept")
+
+    assert (worktree.path / "work.txt").read_text() == "work\n"
+    assert kept_checkouts(tmp_path) == []
+    assert list((tmp_path / "kept").iterdir()) == []
+
+
+def test_a_checkout_without_a_git_file_is_copied_whole(tmp_path):
+    checkout = tmp_path / "plain"
+    checkout.mkdir()
+    (checkout / "work.txt").write_text("work\n", encoding="utf-8")
+
+    kept = keep_checkout_copy(checkout, tmp_path / "kept")
+
+    assert sorted(os.listdir(kept)) == ["work.txt"]
+
+
+def test_a_copy_that_holds_a_git_entry_is_not_finished(git_repo, tmp_path, monkeypatch):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
+    # The identity that should have been left out is not found: the entry is
+    # copied, and the check on the copy itself is what stops it.
+    monkeypatch.setattr(worktree_module, "_own_git_file", lambda source_fd: None)
+
+    with pytest.raises(WorkspaceError, match="was not replaced.*would be a Git working tree"):
+        rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert (worktree.path / "work.txt").read_text() == "work\n"
+    assert kept_checkouts(tmp_path) == []
+    assert list((tmp_path / "kept").iterdir()) == []
+
+
+def test_a_linked_kept_directory_lists_nothing(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "claude-abc-1").mkdir(parents=True)
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    (run_root / "kept").symlink_to(elsewhere)
+
+    assert kept_checkouts(run_root) == []
+
+
+def test_only_an_ascii_number_orders_a_copy_among_its_checkouts_copies(tmp_path):
+    # SUPERSCRIPT TWO is a digit int() refuses; ARABIC-INDIC DIGIT THREE is one
+    # it reads as 3, which would sort that directory between 2 and 10.
+    for name in ("claude-abc-10", "claude-abc-\u0663", "claude-abc-2", "claude-abc-\u00b2"):
+        (tmp_path / "kept" / name).mkdir(parents=True)
+
+    assert [path.name for path in kept_checkouts(tmp_path)] == [
+        "claude-abc-2", "claude-abc-10", "claude-abc-\u00b2", "claude-abc-\u0663",
+    ]
+
+
+def test_copies_are_listed_in_the_order_they_were_made(tmp_path):
+    for number in (1, 2, 10):
+        (tmp_path / "kept" / f"claude-abc-{number}").mkdir(parents=True)
+    (tmp_path / "kept" / "claude-abc-3.partial").mkdir()
+    assert [path.name for path in kept_checkouts(tmp_path)] == [
+        "claude-abc-1", "claude-abc-2", "claude-abc-10",
+    ]
+
+
+def test_the_copy_drops_setuid_bits(git_repo, tmp_path):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "tool").write_text("x\n", encoding="utf-8")
+    (worktree.path / "tool").chmod(0o4755)
+    if not (worktree.path / "tool").stat().st_mode & stat.S_ISUID:
+        pytest.skip("this filesystem does not keep a setuid bit")
+
+    kept = rebuild_worktree(git_repo, worktree, b"", [])
+
+    assert stat.S_IMODE((kept / "tool").stat().st_mode) == 0o755
+
+
+def test_a_failure_after_the_copy_names_it(git_repo, tmp_path, monkeypatch):
+    worktree, base = _linked_worktree(git_repo, tmp_path)
+    (worktree.path / "work.txt").write_text("work\n", encoding="utf-8")
+    real, calls = worktree_module._checkout_verified, []
+
+    def second_fails(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise WorkspaceError("worktree creation failed")
+        return real(*args)
+
+    monkeypatch.setattr(worktree_module, "_checkout_verified", second_fails)
+    with pytest.raises(WorkspaceError, match="the old files were copied to") as caught:
+        rebuild_worktree(git_repo, worktree, b"", [])
+
+    (kept,) = kept_checkouts(tmp_path)
+    assert str(kept) in str(caught.value)
+    assert (kept / "work.txt").read_text() == "work\n"
 
 
 def test_rebuild_handles_an_empty_patch(git_repo, tmp_path):

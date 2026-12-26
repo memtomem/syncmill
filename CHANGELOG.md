@@ -183,9 +183,22 @@ All notable changes to SyncMill are documented here.
   `diff.renames`, which only change its form, no longer do. Patches stored
   before this fix stay as they are. `room repair` from a candidate stored
   under such a setting can stop with `does not reproduce its patch`; the
-  member's worktree is kept and the room needs recovery. A repair is now
-  refused, before it starts, when the member's worktree holds a Git repository
-  the candidate does not record.
+  member's worktree is kept and the room needs recovery.
+- A Room no longer deletes a member's checkout when it rebuilds it from a patch
+  (#338): before a repair whose checkout differs from the candidate, and after
+  a gate that changed the worktree. The old files are copied first to `kept/`
+  under the room's workspace, ignored files and embedded Git repositories
+  included. A foreground command prints the path; a detached round does not.
+  `room show` lists the copies as `kept_checkouts`, or says why it cannot as
+  `kept_checkouts_error` when the room's recorded workspace paths do not pass
+  its checks. The copy takes time and disk in proportion to the checkout.
+  It holds working files, not what was only staged or the commits an agent
+  made there, and is removed when the
+  room's workspaces are cleaned up: a `fresh` or `branch-from` round,
+  `room apply`, `room close` or `room prune`. If the copy cannot be made, the
+  checkout is not replaced. A worktree that cannot be read as a patch, such as
+  one holding a Git repository without a commit, is no longer rebuilt: a
+  repair is refused before it starts, and after a gate the room needs recovery.
 - `room compare` and `room export` no longer report a round's unfinished members
   as `no_candidate` (`lease expired`) while its worker is still running past the
   lease.
@@ -236,8 +249,9 @@ All notable changes to SyncMill are documented here.
   enters the candidate's patch or reaches your source on `apply` (#268). Every
   `run` strategy now captures the candidate before its gate runs. A Room rebuilds a
   member's worktree when the gate changed it, so the file stays out of later rounds
-  too. That rebuild removes the worktree's ignored files, and the room records a
-  `workspace.rebuilt` event.
+  too. That rebuild takes the worktree's ignored files out of the checkout (they
+  stay in a copy, see #338 above), and the room records a `workspace.rebuilt`
+  event.
 
   **This changes what a fixing gate does.** Edits from a gate such as `ruff format`
   or `prettier --write` used to land in a `run` winner's patch, and are now dropped.

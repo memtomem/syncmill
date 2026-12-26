@@ -783,21 +783,174 @@ def _checkout_verified(
         raise WorkspaceError(f"worktree {worktree.path} does not reproduce its patch")
 
 
-def rebuild_worktree(
-    control_repo: Path, worktree: Worktree, patch: bytes, files: Sequence[str]
+#: Where a room keeps copies of the checkouts a rebuild replaced, beside
+#: ``worktrees/`` in the run root, so cleaning the room's workspaces removes them.
+KEPT_DIR = "kept"
+_PARTIAL_SUFFIX = ".partial"
+
+
+def _own_git_file(source_fd: int) -> tuple[int, int] | None:
+    """The device and inode of the ``.git`` file of the checkout open at
+    ``source_fd``, or ``None`` when it has none.
+
+    The file names the admin directory the rebuilt checkout will use, so a copy
+    holding it would be a working tree of that checkout's index. It is found by
+    asking the filesystem for ``.git`` and not by comparing names: on a
+    case-insensitive volume the entry can be listed as ``.GIT``. Anything else
+    under that name (a directory, a link, a file with a second name) is not what
+    Git wrote there, and leaving it out could lose content, so it is refused.
+    """
+    try:
+        info = os.stat(".git", dir_fd=source_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise WorkspaceError("its .git is not the file Git wrote for a linked worktree")
+    return info.st_dev, info.st_ino
+
+
+def _copy_directory(
+    source_fd: int, target: Path, *, leave_out: tuple[int, int] | None = None
 ) -> None:
-    """Replace ``worktree`` with a fresh checkout holding exactly ``patch``.
+    """Copy the open directory ``source_fd`` into the new directory ``target``.
+
+    No link is followed: a link is copied as a link, and a file or directory
+    that became one since it was listed fails the copy. Sockets, fifos and
+    devices are left out, and so is the entry of this directory whose device and
+    inode are ``leave_out``.
+    """
+    with os.scandir(source_fd) as entries:
+        names = sorted(entry.name for entry in entries)
+    for name in names:
+        info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) == leave_out:
+            continue
+        copy = target / name
+        if stat.S_ISLNK(info.st_mode):
+            os.symlink(os.readlink(name, dir_fd=source_fd), copy)
+        elif stat.S_ISDIR(info.st_mode):
+            child = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source_fd
+            )
+            try:
+                os.mkdir(copy, 0o700)
+                _copy_directory(child, copy)
+            finally:
+                os.close(child)
+            # Owner access stays, so cleaning the room can remove the copy.
+            os.chmod(copy, info.st_mode & 0o777 | 0o700)
+        elif stat.S_ISREG(info.st_mode):
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_fd)
+            with os.fdopen(descriptor, "rb") as reader, open(copy, "xb") as writer:
+                shutil.copyfileobj(reader, writer)
+            os.chmod(copy, info.st_mode & 0o777)  # no setuid, setgid or sticky bit
+            os.utime(copy, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def keep_checkout_copy(checkout: Path, kept_root: Path) -> Path:
+    """Copy ``checkout`` as plain files to a new directory under ``kept_root``.
+
+    The copy is what a rebuild leaves of the files its patch does not hold:
+    ignored files, an embedded repository, what a failed attempt wrote. It is not
+    a Git working tree and the control repository does not know it: the
+    checkout's own ``.git`` file is left out (:func:`_own_git_file`), and a copy
+    that still has a ``.git`` at its top is not finished. It is written under a
+    ``.partial`` name and renamed when done, so a directory without that suffix
+    is a copy that finished. A process still writing into the checkout while it
+    is copied is not detected.
+    """
+    try:
+        try:
+            os.mkdir(kept_root, 0o700)
+        except FileExistsError:
+            pass
+        if not stat.S_ISDIR(os.lstat(kept_root).st_mode):
+            raise WorkspaceError(f"{kept_root} is not a directory")
+        number = 1
+        while os.path.lexists(kept_root / f"{checkout.name}-{number}") or os.path.lexists(
+            kept_root / f"{checkout.name}-{number}{_PARTIAL_SUFFIX}"
+        ):
+            number += 1
+        kept = kept_root / f"{checkout.name}-{number}"
+        partial = kept_root / f"{kept.name}{_PARTIAL_SUFFIX}"
+        source_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.mkdir(partial, 0o700)  # fails if another attempt owns the name
+            try:
+                _copy_directory(source_fd, partial, leave_out=_own_git_file(source_fd))
+                if os.path.lexists(partial / ".git"):
+                    raise WorkspaceError("the copy would be a Git working tree")
+                if os.path.lexists(kept):
+                    raise WorkspaceError(f"{kept} appeared while the copy was made")
+                os.rename(partial, kept)
+            except BaseException:
+                shutil.rmtree(partial, ignore_errors=True)
+                raise
+        finally:
+            os.close(source_fd)
+    except (OSError, WorkspaceError) as exc:
+        raise WorkspaceError(
+            f"could not keep a copy of worktree {checkout}, so it was not replaced: {exc}"
+        ) from exc
+    return kept
+
+
+def kept_checkouts(run_root: Path) -> list[Path]:
+    """The finished copies under ``run_root``, each checkout's in the order made."""
+
+    def order(path: Path) -> tuple[str, int, str]:
+        name, _, number = path.name.rpartition("-")
+        if number.isascii() and number.isdigit():
+            return name, int(number), ""
+        return path.name, 0, number
+
+    kept_root = run_root / KEPT_DIR
+    try:
+        # A ``kept`` that is a link is not a directory this module made.
+        descriptor = os.open(kept_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        with os.scandir(descriptor) as entries:
+            return sorted(
+                (
+                    kept_root / entry.name
+                    for entry in entries
+                    if entry.is_dir(follow_symlinks=False)
+                    and not entry.name.endswith(_PARTIAL_SUFFIX)
+                ),
+                key=order,
+            )
+    except OSError:
+        return []
+    finally:
+        os.close(descriptor)
+
+
+def rebuild_worktree(
+    control_repo: Path,
+    worktree: Worktree,
+    patch: bytes,
+    files: Sequence[str],
+    *,
+    kept_root: Path | None = None,
+) -> Path:
+    """Replace ``worktree`` with a fresh checkout holding exactly ``patch``, and
+    return where the old checkout's files were copied.
 
     Same path and branch, so a provider session bound to the path still resumes.
-    Everything else in the old checkout is gone, ignored files included: this is
-    not a repair of the tree in place, which would have to reason about ignore
-    rules the old tree changed, embedded repositories and directory collisions.
+    Everything else leaves the checkout, ignored files included: this is not a
+    repair of the tree in place, which would have to reason about ignore rules
+    the old tree changed, embedded repositories and directory collisions. So the
+    old files are copied first (:func:`keep_checkout_copy`, by default to
+    ``kept/`` beside the checkout); if that fails, nothing is replaced and no
+    copy is left. The copy holds working files: not what was only staged, and
+    not the commits an agent made in the checkout, whose branch is deleted and
+    starts again at the base.
 
-    The patch is proven on a scratch checkout first. A patch can fail to rebuild
-    its tree (a commit inside an embedded repository is only a gitlink in it), and
-    the old checkout may then hold the only copy of the work, so it stays.
-    ``files`` is the list recorded with the patch: one stored before #334 under a
-    diff driver that prints nothing lacks a file the list still names.
+    The patch is proven on a scratch checkout before that. ``files`` is the list
+    recorded with the patch: one stored before #334 under a diff driver that
+    prints nothing lacks a file the list still names.
     """
     rehearsal = Worktree(
         worktree.path.with_name(f"{worktree.path.name}-rebuild"),
@@ -810,9 +963,16 @@ def rebuild_worktree(
         _checkout_verified(control_repo, rehearsal, patch, files)
     finally:
         cleanup_worktree(control_repo, rehearsal)
+    kept = keep_checkout_copy(worktree.path, kept_root or worktree.path.parent / KEPT_DIR)
     if not cleanup_worktree(control_repo, worktree):
-        raise WorkspaceError(f"could not remove worktree {worktree.path}")
-    _checkout_verified(control_repo, worktree, patch, files)
+        raise WorkspaceError(
+            f"could not remove worktree {worktree.path}; its files were copied to {kept}"
+        )
+    try:
+        _checkout_verified(control_repo, worktree, patch, files)
+    except WorkspaceError as exc:
+        raise WorkspaceError(f"{exc}; the old files were copied to {kept}") from exc
+    return kept
 
 
 def cleanup_worktree(repo_root: Path, worktree: Worktree) -> bool:

@@ -72,7 +72,9 @@ from syncmill.worktree import (
     cleanup_worktree,
     fingerprint_matches,
     like_stored,
+    KEPT_DIR,
     patch_has_gitlink,
+    kept_checkouts,
     rebuild_worktree,
     repository_fingerprint,
     trusted_admin_dir,
@@ -5320,7 +5322,7 @@ class RoomCoordinator:
                 for value, control_repo, worktree_path in validated
             }
             if target is not None:
-                self._refuse_unrecorded_repository(retained_worktrees[target.member_id])
+                self._refuse_unreadable_worktree(retained_worktrees[target.member_id])
             source_fingerprint = room["source_fingerprint"]
             snapshot_commit = room["snapshot_commit"]
             tree = (
@@ -5465,6 +5467,7 @@ class RoomCoordinator:
                 # A failed attempt since the parent can have left changes here.
                 self._keep_candidate_tree(
                     room_id,
+                    round_row["id"],
                     target.member_id,
                     worktrees[0],
                     parent_patch,
@@ -5657,7 +5660,13 @@ class RoomCoordinator:
                 saved.append(manifest)
                 if report is not None:
                     self._keep_candidate_tree(
-                        room_id, member["member_id"], worktree, patch or "", files, existing
+                        room_id,
+                        round_row["id"],
+                        member["member_id"],
+                        worktree,
+                        patch or "",
+                        files,
+                        existing,
                     )
             self.store.publish_checkpoint(room_id, round_row["id"], saved)
             self.store.finish_round(room_id, round_row["id"])
@@ -5697,30 +5706,27 @@ class RoomCoordinator:
                 pool.cleanup_all()
 
     @staticmethod
-    def _refuse_unrecorded_repository(worktree: Worktree) -> None:
-        """Refuse a repair whose rebuild would delete a Git repository.
+    def _refuse_unreadable_worktree(worktree: Worktree) -> None:
+        """Refuse a repair whose worktree cannot be captured.
 
-        A parent holding one is refused when the repair is planned, so one found
-        here is not in the parent's patch: a failed attempt left it, or a release
-        before #334 captured the parent under ``diff.ignoreSubmodules`` and did not
-        record it. Runs before the round is claimed, so the room stays usable.
+        Without a capture nothing says whether the worktree still holds the
+        parent, and it is never replaced on a guess (#338). An embedded repository
+        without a commit is one way to get here. Runs before the round is claimed,
+        so the room stays usable.
         """
         try:
-            changes = capture_changes(
-                worktree.path, worktree.base_commit, git_dir=worktree.git_dir
-            )
-        except PatchCaptureError:
-            return  # compared again under the lease, where a failure is recorded
-        if patch_has_gitlink(changes.patch.encode("utf-8", errors="surrogateescape")):
+            capture_changes(worktree.path, worktree.base_commit, git_dir=worktree.git_dir)
+        except PatchCaptureError as exc:
             raise RoomError(
-                "the member's worktree holds a Git repository that the candidate does "
-                f"not record, and a repair would delete it; move it out of {worktree.path}, "
+                f"the member's worktree cannot be read as a patch ({exc}), so the "
+                f"repair cannot tell whether to rebuild it; look in {worktree.path}, "
                 "then repair again"
-            )
+            ) from exc
 
     def _keep_candidate_tree(
         self,
         room_id: str,
+        round_id: str,
         member_id: str,
         worktree: Worktree,
         patch: str,
@@ -5733,32 +5739,36 @@ class RoomCoordinator:
 
         The worktree outlives the candidate, so a file the gate left would enter
         the next round's patch (#268), and a repair must start from its parent.
-        Only a tree that differs is rebuilt, which costs its ignored files. A
-        failure propagates to the round's recovery path, so a tree that may hold
-        something else is never reused.
+        Only a tree that differs is rebuilt. The old files are copied first and
+        stay until the room's workspaces are cleaned up (#338); a worktree that
+        cannot be captured is not replaced. A failure propagates to the round's
+        recovery path, so a tree that may hold something else is never reused.
         """
+        if worktree.git_dir is None:
+            raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
         try:
-            if worktree.git_dir is None:
-                raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
-            unchanged = capture_changes(
+            captured = capture_changes(
                 worktree.path, worktree.base_commit, git_dir=worktree.git_dir
-            ).patch == patch
-        except PatchCaptureError:
-            unchanged = False
-        if unchanged:
+            ).patch
+        except PatchCaptureError as exc:
+            raise RoomError(
+                f"room worktree {worktree.path} cannot be read as a patch ({exc}), "
+                "so it was not rebuilt"
+            ) from exc
+        if captured == patch:
             return
-        control_repo = next(
-            Path(value["control_repo"])
-            for value in workspaces
-            if value["member_id"] == member_id
-        )
-        rebuild_worktree(
-            control_repo, worktree, patch.encode("utf-8", errors="surrogateescape"), files
+        workspace = next(value for value in workspaces if value["member_id"] == member_id)
+        event = {"round_id": round_id, "member_id": member_id, "reason": reason}
+        self.store.record_event(room_id, "workspace.rebuilding", event)
+        kept = rebuild_worktree(
+            Path(workspace["control_repo"]),
+            worktree,
+            patch.encode("utf-8", errors="surrogateescape"),
+            files,
+            kept_root=Path(workspace["run_root"]) / KEPT_DIR,
         )
         self.store.record_event(
-            room_id,
-            "workspace.rebuilt",
-            {"member_id": member_id, "reason": reason},
+            room_id, "workspace.rebuilt", {**event, "kept_path": str(kept)}
         )
 
     def _memory_context(self, room_id: str, prompt: str) -> str:
@@ -6057,6 +6067,23 @@ class RoomCoordinator:
             validated.append((value, control_repo, worktree_path))
         return room, validated
 
+    def kept_checkouts(self, room_id: str) -> list[str]:
+        """The copies rebuilds left under this room's current workspaces (#338).
+
+        Each recorded run root passes the check a cleanup makes before it
+        deletes there (:meth:`_validated_run_root`), so a record that names a
+        link, or a directory that is not this room's, raises ``RoomError``
+        instead of listing what is in it.
+        """
+        room = self.store.get_room(room_id)
+        roots = sorted(
+            {
+                self._validated_run_root(room, value["run_root"])
+                for value in self.store.list_workspaces(room_id)
+            }
+        )
+        return [str(path) for root in roots for path in kept_checkouts(root)]
+
     def _cleanup_workspaces(self, room_id: str) -> None:
         values = self.store.list_workspaces(room_id)
         room, validated_workspaces = self._validated_workspace_records(
@@ -6094,6 +6121,17 @@ class RoomCoordinator:
         if failures:
             raise RoomError("could not clean room workspaces: " + ", ".join(failures))
         for root in roots:
+            # Copies of replaced checkouts leave their reported name first, so a
+            # removal that stops halfway cannot leave one that reads as complete.
+            discarded = root / f"{KEPT_DIR}.discarded"
+            shutil.rmtree(discarded, ignore_errors=True)
+            try:
+                os.rename(root / KEPT_DIR, discarded)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                failures.append(str(root / KEPT_DIR))
+                continue
             shutil.rmtree(root, ignore_errors=True)
             if root.exists():
                 failures.append(str(root))

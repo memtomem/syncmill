@@ -420,7 +420,10 @@ def _compare_room(tmp_path, *, prompt="p", files=("a",)):
     store.finish_round(room["id"], rnd["id"])
     closed: list[bool] = []
     coordinator = types.SimpleNamespace(
-        store=store, repo_root=tmp_path, close=lambda: closed.append(True)
+        store=store,
+        repo_root=tmp_path,
+        close=lambda: closed.append(True),
+        kept_checkouts=lambda room_id: [],  # this room has no workspace
     )
     return room["id"], manifest["candidate_id"], coordinator, closed
 
@@ -5197,6 +5200,10 @@ def test_room_round_usage_render_degrades_per_candidate(monkeypatch, runner, tmp
 
         def preflight_round(self, room_id, prompt, **kwargs):
             return {}
+
+        def kept_checkouts(self, room_id):
+            return []
+
         class store:  # noqa: N801
             @staticmethod
             def list_candidates(room_id):
@@ -5329,8 +5336,12 @@ def test_room_candidates_shows_cache_column_when_usage_present(
 # ── room prompt UX: --prompt-file / echo / rounds ──────────────────────────
 
 
-def _prompt_ux_coordinator(monkeypatch, tmp_path, *, rounds=None, room_prompt="create prompt"):
+def _prompt_ux_coordinator(
+    monkeypatch, tmp_path, *, rounds=None, room_prompt="create prompt", copies_made=()
+):
+    """``copies_made``: the copies of rebuilt checkouts the round leaves behind."""
     captured: dict = {}
+    kept: list[str] = []
 
     class Coordinator:
         class store:  # noqa: N801
@@ -5361,9 +5372,13 @@ def _prompt_ux_coordinator(monkeypatch, tmp_path, *, rounds=None, room_prompt="c
         def resumes_with_lesson_history(self, room_id, **kwargs):
             return False
 
+        def kept_checkouts(self, room_id):
+            return list(kept)
+
         def run_round(self, room_id, prompt, **kwargs):
             captured["round_prompt"] = prompt
             captured["round_kwargs"] = kwargs
+            kept.extend(copies_made)
             return {"id": room_id, "state": "awaiting_decision"}
 
         def close(self):
@@ -5374,6 +5389,26 @@ def _prompt_ux_coordinator(monkeypatch, tmp_path, *, rounds=None, room_prompt="c
         lambda repo: (tmp_path, _NO_BOARD_CONFIG, Coordinator()),
     )
     return captured
+
+
+def test_room_round_says_where_a_rebuilt_checkout_was_copied(monkeypatch, runner, tmp_path):
+    copy = str(tmp_path / "kept" / "claude-abc-1")
+    _prompt_ux_coordinator(monkeypatch, tmp_path, copies_made=[copy])
+
+    res = runner.invoke(cli, ["room", "round", "room-1", "next"])
+
+    assert res.exit_code == 0, res.output
+    assert f"The copy is in {copy}" in res.stderr
+    assert "Copies stay until the room's workspaces are cleaned up" in res.stderr
+
+
+def test_room_round_that_copied_nothing_says_nothing_about_copies(monkeypatch, runner, tmp_path):
+    _prompt_ux_coordinator(monkeypatch, tmp_path)
+
+    res = runner.invoke(cli, ["room", "round", "room-1", "next"])
+
+    assert res.exit_code == 0, res.output
+    assert "copy" not in res.stderr.lower() and "copies" not in res.stderr.lower()
 
 
 def test_room_create_prompt_file_and_stdin(monkeypatch, runner, tmp_path):

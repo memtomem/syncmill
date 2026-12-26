@@ -235,11 +235,14 @@ Checked in `preflight_round` and again inside `start_round`'s transaction:
 
 After the lease is held and before any prompt is built, the target's checkout is compared with
 the parent's patch through `capture_changes`. If they match, the checkout is kept. If they differ,
-which is what a failed attempt since the parent leaves, or if the capture fails, `rebuild_worktree`
-replaces it at the path and branch its `room_workspaces` row records:
+which is what a failed attempt since the parent leaves, `rebuild_worktree` replaces it at the path
+and branch its `room_workspaces` row records. If the capture fails, nothing is replaced (#338): the
+same capture runs before the round is claimed and refuses the repair there, and a failure under the
+lease goes to recovery.
 
 ```text
 rehearse the patch on a scratch checkout, then remove it
+copy the checkout as plain files to <run_root>/kept/<name>-<n>   (#338; no copy, no replacement)
 cleanup_worktree(control, worktree)
 git worktree add -b <branch> <path> <base>
 git apply --binary -   (skipped for an empty patch)
@@ -247,12 +250,38 @@ capture_changes(worktree, base)  must have the parent's patch
 ```
 
 `branch-from` shares the `worktree add` and `apply` steps through `_checkout_from_patch`. A
-mismatch or any failure goes to the existing recovery path before a provider starts. Nothing is
-lost, since the parent's patch is in its artifact.
+mismatch or any failure goes to the existing recovery path before a provider starts.
 
-**The cost of a rebuild: ignored files do not survive it.** Installed dependencies and caches an
-agent or gate left in the checkout are gone, as they are after `branch-from`. A gate that relies on
-them can fail on the repair until the agent reinstalls them. A kept checkout holds them, so the
+**The old checkout is copied, not moved (#338).** The first version deleted it, and each review
+found another thing the patch does not hold: an embedded repository, a failed attempt's files.
+Moving it aside was designed twice and rejected in review both times, because every way of moving a
+worktree changes the control repository's admin state: `git worktree prune` removes a submodule's
+object database and a damaged peer's entry, a reused admin name binds the kept directory to the new
+checkout's index, `git worktree move` can fail after it moved, and a branch rename can change a
+peer's HEAD. A copy touches none of that. It is plain files, written under a `.partial` name and
+renamed when done, with no link followed and the checkout's own `.git` file left out so the copy
+is no working tree. That file is found by asking the filesystem for `.git` and matching device and
+inode, since a case-insensitive volume can list it as `.GIT`; a copy that still has a `.git` at its
+top is not finished, and a checkout whose `.git` is a directory, a link or a file with a second
+name is not replaced. Its limits: it costs time and disk in
+proportion to the checkout, it holds working files and not what was only staged, the commits an
+agent made in the checkout get no ref (the branch is deleted and starts again at the base), a
+process still writing during the copy is not detected, and an embedded linked worktree or a
+submodule whose objects live outside the checkout is copied as files only. The copies go when the
+room's workspaces are cleaned up (`fresh`, `branch-from`, apply, close, prune); there is no cap and
+no eviction. `RoomCoordinator.kept_checkouts` lists them for `room show` and for the notice a
+foreground round prints, only under run roots that pass the check a cleanup makes before it deletes
+(`_validated_run_root`); `room show` reports a failed check as `kept_checkouts_error`.
+
+Two parts of the first implementation were removed after review found new cases in each twice.
+It stored the checkout's `.git` in the copy under another name, chosen by comparing names, and it
+gave the old branch tip and HEAD a ref under `refs/syncmill/kept/`. The file holds only the path of
+the checkout's admin directory, so leaving it out loses nothing, and the refs had to tell an absent
+branch from an unreadable one for every state an agent can leave HEAD in.
+
+**The cost of a rebuild: ignored files leave the checkout.** Installed dependencies and caches an
+agent or gate left there are in the copy and no longer where the agent works, as after
+`branch-from`. A gate that relies on them can fail on the repair until the agent reinstalls them. A kept checkout holds them, so the
 preview and the prompt say these files may be missing, and neither says which: the prompt's
 digest is bound by the plan, so it stays one string.
 
@@ -524,8 +553,9 @@ This design fixes neither.
    `recovery_required` like any round, so a good earlier candidate can no longer be selected. A
    lease-safe recovery back to `awaiting_decision` would help every round type, which makes it
    its own change rather than part of this one.
-5. **Ignored files on repair.** Approved: accept the loss, matching `branch-from`, and state it
-   in the preview and the agent's prompt. Claude and Codex resume across the rebuild (section 2).
+5. **Ignored files on repair.** Approved: they leave the checkout, matching `branch-from`, and
+   the preview and the agent's prompt say so. Since #338 they are not lost: the old checkout is
+   copied first (section 5.2). Claude and Codex resume across the rebuild (section 2).
    So does Kimi Code, measured for PR 1. #273 narrowed this: the loss now happens only when a
    rebuild does (section 5.2), so a smoke of the resume must force a mismatch first, since an
    ordinary retained tree is kept.

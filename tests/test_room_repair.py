@@ -23,6 +23,7 @@ from syncmill.room_compare import (
     starting_tree_label,
     starts_from,
 )
+import syncmill.cli as cli_module
 from syncmill.rooms import (
     RoomCoordinator,
     RoomError,
@@ -473,8 +474,30 @@ def _embed(number, workdir):
         subprocess.run(["git", *args], cwd=inner, check=True, capture_output=True)
 
 
-def test_a_repository_the_parent_does_not_record_is_never_deleted(
-    make, monkeypatch, isolated_home, tmp_path
+def _unborn(workdir: Path, name: str = "unborn") -> Path:
+    """An embedded repository without a commit: ``git add`` cannot record it."""
+    inner = workdir / name
+    inner.mkdir()
+    (inner / "y").write_text("never committed\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=inner, check=True, capture_output=True)
+    return inner
+
+
+def _kept(room) -> list[Path]:
+    return [Path(path) for path in room.coordinator.kept_checkouts(room.room_id)]
+
+
+def _unchanged_by_a_refusal(room, before: dict) -> None:
+    after = room.store.get_room(room.room_id)
+    assert after["state"] == "awaiting_decision"
+    assert after["revision"] == before["revision"]
+    assert len(room.rounds()) == 1
+    assert _kept(room) == []
+    assert room.events("workspace.rebuilding") == []
+
+
+def test_a_repository_the_parent_does_not_record_is_kept_in_the_copy(
+    make, monkeypatch, isolated_home
 ):
     """A release before #334 left it out under ``diff.ignoreSubmodules``."""
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
@@ -487,16 +510,231 @@ def test_a_repository_the_parent_does_not_record_is_never_deleted(
     parent = room.candidate("claude")
     manifest = room.store.candidates.load(parent["artifact_path"])
     assert manifest["files_changed"] == ["claude.txt"]
-    nested = room.worktree("claude") / "vendored"
 
-    with pytest.raises(RoomError, match="holds a Git repository"):
+    room.repair(parent["id"])
+
+    assert room.candidate("claude")["round_number"] == 2
+    assert not (room.worktree("claude") / "vendored").exists()
+    (kept,) = _kept(room)
+    assert (kept / "vendored" / "x").read_text() == "the only copy\n"
+    log = subprocess.run(
+        ["git", "log", "--format=%s"], cwd=kept / "vendored", capture_output=True, text=True
+    )
+    assert log.stdout.strip() == "x"
+
+
+def test_a_worktree_that_cannot_be_captured_is_refused_before_a_round_exists(make):
+    """Issue 338, case 2: a failed capture used to count as "it differs"."""
+    claude = Member("claude")
+    room = make(claude)
+    room.round()
+    parent = room.candidate("claude")
+    before = room.store.get_room(room.room_id)
+    unborn = _unborn(room.worktree("claude"))
+
+    with pytest.raises(RoomError, match="cannot be read as a patch"):
         room.repair(parent["id"])
 
-    assert (nested / "x").read_text() == "the only copy\n"
-    assert room.store.get_room(room.room_id)["state"] == "awaiting_decision"
-    nested.rename(tmp_path / "moved")
+    _unchanged_by_a_refusal(room, before)
+    assert (unborn / "y").read_text() == "never committed\n"
+    assert len(claude.scopes) == 1
+    shutil.rmtree(unborn)
     room.repair(parent["id"])
     assert room.candidate("claude")["round_number"] == 2
+
+
+def test_an_unrecorded_repository_beside_an_unborn_one_is_refused_with_both_intact(
+    make, monkeypatch, isolated_home
+):
+    """The comment on issue 338: the failed capture used to skip the check."""
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    (isolated_home / ".gitconfig").write_text("[diff]\nignoreSubmodules = all\n")
+    room = make(Member("claude", on_call=lambda n, w: _embed(n, w) if n == 1 else None))
+    with monkeypatch.context() as patched:
+        patched.setattr("syncmill.worktree.git_diff_argv", lambda *a: ["git", "diff", *a])
+        room.round()
+    parent = room.candidate("claude")
+    before = room.store.get_room(room.room_id)
+    unborn = _unborn(room.worktree("claude"))
+
+    with pytest.raises(RoomError, match="cannot be read as a patch"):
+        room.repair(parent["id"])
+
+    _unchanged_by_a_refusal(room, before)
+    assert (unborn / "y").exists()
+    assert (room.worktree("claude") / "vendored" / ".git").is_dir()
+    assert (room.worktree("claude") / "vendored" / "x").read_text() == "the only copy\n"
+
+
+def test_a_repository_inside_a_tracked_directory_is_kept_in_the_copy(make, git_repo):
+    """Issue 338, case 3: Git records plain file changes there, and no gitlink."""
+    (git_repo / "pkg").mkdir()
+    (git_repo / "pkg" / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    for args in (["add", "-A"], ["commit", "-q", "-m", "pkg"]):
+        subprocess.run(["git", *args], cwd=git_repo, check=True, capture_output=True)
+
+    def nest(number, workdir):
+        if number != 2:
+            return
+        (workdir / "pkg" / "only-here.txt").write_text("the only copy\n", encoding="utf-8")
+        for args in (
+            ["init", "-q"], ["add", "-A"],
+            ["-c", "user.email=t@t.test", "-c", "user.name=T", "commit", "-q", "-m", "inner"],
+        ):
+            subprocess.run(["git", *args], cwd=workdir / "pkg", check=True, capture_output=True)
+
+    room = make(Member("claude", on_call=nest, fail_calls={2}))
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])  # the failed attempt leaves the nested repository
+    assert not patch_has_gitlink(room.live_patch("claude").encode())
+
+    room.repair(parent["id"])
+
+    assert room.candidate("claude", 3)["state"] == "completed"
+    assert not (room.worktree("claude") / "pkg" / ".git").exists()
+    (kept,) = _kept(room)
+    assert (kept / "pkg" / "only-here.txt").read_text() == "the only copy\n"
+    log = subprocess.run(
+        ["git", "log", "--format=%s"], cwd=kept / "pkg", capture_output=True, text=True
+    )
+    assert log.stdout.strip() == "inner"
+
+
+def test_what_a_rebuild_replaces_is_copied_and_recorded(make):
+    """Issue 338, case 1 comes down to this: the bytes the patch does not hold."""
+    room = make(Member("claude", fail_calls={2}))
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])  # leaves "call 2" where the parent says "call 1"
+    work = room.worktree("claude")
+    (work / "notes.txt").write_text("only in the checkout\n", encoding="utf-8")
+
+    room.repair(parent["id"])
+
+    (kept,) = _kept(room)
+    assert kept.parent == Path(room.workspace("claude")["run_root"]) / "kept"
+    assert (kept / "claude.txt").read_text() == "call 2\n"
+    assert (kept / "notes.txt").read_text() == "only in the checkout\n"
+    assert not (work / "notes.txt").exists()
+    round_id = room.rounds()[-1]["id"]
+    assert [e["payload"] for e in room.events("workspace.rebuilding")] == [
+        {
+            "round_id": round_id,
+            "member_id": "claude",
+            "reason": "the worktree differed from the repair's parent",
+        }
+    ]
+    assert [e["payload"] for e in room.events("workspace.rebuilt")] == [
+        {
+            "round_id": round_id,
+            "member_id": "claude",
+            "reason": "the worktree differed from the repair's parent",
+            "kept_path": str(kept),
+        }
+    ]
+
+
+def test_a_rebuild_before_the_agent_and_one_after_its_gate_keep_two_copies(make):
+    room = make(
+        Member("claude", fail_calls={2}),
+        gate={"commands": ["python3 -c \"open('gate-debris.txt','w').write('x')\""]},
+    )
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])
+    before = len(_kept(room))
+
+    room.repair(parent["id"])
+
+    new = _kept(room)[before:]
+    assert len(new) == 2
+    assert (new[0] / "claude.txt").read_text() == "call 2\n"
+    assert not (new[0] / "gate-debris.txt").exists()
+    assert (new[1] / "gate-debris.txt").read_text() == "x"
+    round_id = room.rounds()[-1]["id"]
+    rebuilt = [e["payload"] for e in room.events("workspace.rebuilt")][-2:]
+    assert [(e["round_id"], e["kept_path"]) for e in rebuilt] == [
+        (round_id, str(new[0])),
+        (round_id, str(new[1])),
+    ]
+
+
+@pytest.mark.parametrize("discard", ["fresh", "close"])
+def test_the_copies_go_when_the_rooms_workspaces_are_cleaned_up(make, discard):
+    room = make(Member("claude", fail_calls={2}))
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])
+    room.repair(parent["id"])
+    (kept,) = _kept(room)
+
+    if discard == "fresh":
+        room.round(lineage="fresh")
+    else:
+        room.coordinator.close_room(room.room_id)
+
+    assert not kept.exists()
+    assert _kept(room) == []
+
+
+def test_a_cleanup_that_stops_halfway_leaves_no_copy_that_reads_complete(make, monkeypatch):
+    room = make(Member("claude", fail_calls={2}))
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])
+    room.repair(parent["id"])
+    (kept,) = _kept(room)
+    run_root = Path(room.workspace("claude")["run_root"])
+    real = shutil.rmtree
+
+    def halfway(path, *args, **kwargs):
+        if Path(path) == run_root:
+            (run_root / "kept.discarded" / kept.name / "claude.txt").unlink()
+            return None  # the rest stays, as when a removal is interrupted
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", halfway)
+    with pytest.raises(RoomError, match="could not clean room workspaces"):
+        room.coordinator.close_room(room.room_id)
+
+    assert _kept(room) == []
+    assert (run_root / "kept.discarded" / kept.name).is_dir()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_command_says_where_the_copy_is_even_when_the_round_fails(make, capsys, fails):
+    room = make(Member("claude", fail_calls={2}, raise_calls={3} if fails else ()))
+    room.round()
+    parent = room.candidate("claude")
+    room.repair(parent["id"])
+    capsys.readouterr()
+
+    def run():
+        with cli_module._kept_checkouts_reported(room.coordinator, room.room_id):
+            room.repair(parent["id"])
+
+    if fails:  # the provider goes away after the checkout was rebuilt for it
+        with pytest.raises(Exception, match="the worker went away"):
+            run()
+    else:
+        run()
+
+    run_root = Path(room.workspace("claude")["run_root"])
+    (kept,) = sorted((run_root / "kept").iterdir())
+    err = capsys.readouterr().err
+    assert f"The copy is in {kept}" in err
+    assert "`fresh` or `branch-from` round, `room apply`, `room close` or `room prune`" in err
+
+
+def test_a_round_that_rebuilds_nothing_says_nothing(make, capsys):
+    room = make(Member("claude"))
+    room.round()
+    capsys.readouterr()
+    with cli_module._kept_checkouts_reported(room.coordinator, room.room_id):
+        room.repair(room.candidate("claude")["id"])
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("files", [None, "claude.txt", ["claude.txt", 1]])
@@ -1003,6 +1241,41 @@ def _invoke(*args: str):
     return CliRunner().invoke(cli, ["room", "repair", *args])
 
 
+def test_copies_are_listed_only_under_a_run_root_that_is_the_rooms_own(cli_room, capsys):
+    coordinator, room_id = cli_room.coordinator, cli_room.room_id
+    workspace = next(
+        value
+        for value in coordinator.store.list_workspaces(room_id)
+        if value["member_id"] == "claude"
+    )
+    (Path(workspace["path"]) / "debris.txt").write_text("debris\n", encoding="utf-8")
+    plan = coordinator.build_repair_plan(cli_room.parent["id"], "fix it")
+    coordinator.run_round(room_id, plan.prompt, target=plan)
+    run_root = Path(workspace["run_root"])
+    (kept,) = (run_root / "kept").iterdir()
+
+    assert coordinator.kept_checkouts(room_id) == [str(kept)]
+    shown = json.loads(CliRunner().invoke(cli, ["room", "show", room_id]).output)
+    assert shown["kept_checkouts"] == [str(kept)]
+
+    # The recorded run root now names a link to a directory that is not the room's.
+    elsewhere = run_root.with_name("elsewhere")
+    run_root.rename(elsewhere)
+    run_root.symlink_to(elsewhere)
+
+    with pytest.raises(RoomError, match="unsafe paths"):
+        coordinator.kept_checkouts(room_id)
+    result = CliRunner().invoke(cli, ["room", "show", room_id])
+    assert result.exit_code == 0, result.output
+    shown = json.loads(result.output)
+    assert "kept_checkouts" not in shown
+    assert "unsafe paths" in shown["kept_checkouts_error"]
+    capsys.readouterr()
+    with cli_module._kept_checkouts_reported(coordinator, room_id):
+        pass
+    assert capsys.readouterr().err == ""
+
+
 def _token(output: str) -> str:
     return next(line.split()[1] for line in output.splitlines() if line.startswith("Token:"))
 
@@ -1038,6 +1311,23 @@ def test_the_preview_starts_nothing_and_says_what_would_run(cli_room):
 def test_the_preview_says_when_the_provider_starts_cold(cli_room):
     res = _invoke(cli_room.parent["id"], "--prompt", "fix it", "--preview", "--cold")
     assert "starts without the earlier conversation" in res.output
+
+
+def test_room_repair_says_where_the_checkout_it_rebuilt_was_copied(cli_room):
+    workspace = next(
+        value
+        for value in cli_room.coordinator.store.list_workspaces(cli_room.room_id)
+        if value["member_id"] == "claude"
+    )
+    (Path(workspace["path"]) / "debris.txt").write_text("debris\n", encoding="utf-8")
+    token = _token(_invoke(cli_room.parent["id"], "--prompt", "fix it", "--preview").output)
+
+    res = _invoke(cli_room.parent["id"], "--prompt", "fix it", "--confirm", token)
+
+    assert res.exit_code == 0, res.output
+    (kept,) = (Path(workspace["run_root"]) / "kept").iterdir()
+    assert (kept / "debris.txt").read_text() == "debris\n"
+    assert f"The copy is in {kept}" in res.stderr
 
 
 def test_confirm_runs_exactly_what_the_preview_showed(cli_room):
