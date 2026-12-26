@@ -347,3 +347,18 @@ def test_sandboxed_work_runs_in_the_pool_that_ctrl_c_can_stop():
     used = {n.id for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Name)}
     assert "worker_pool" in used
     assert "ThreadPoolExecutor" not in used
+
+
+@pytest.mark.parametrize("name", ["{secret}::test_secret", "../../../secret.py::test_secret", "link.py::test_secret"])
+def test_a_forged_test_name_does_not_read_outside_the_sources(make_pair, tmp_path, name):
+    secret = tmp_path / "secret.py"
+    secret.write_text("def test_secret():\n    assert 'token-42' and False\n")
+    pair = make_pair(OLD, NEW)
+    for side in (pair.old, pair.new):
+        (side.source / "link.py").symlink_to(secret)
+    row = {name.format(secret=secret): {"line": 2, "ok": True, "how": "failed", "error": "E"}}
+    assert check_scan._test_scripts(pair, row) == []
+
+
+def test_only_regular_files_are_read(tmp_path):
+    assert check_scan._read(Path("/dev/zero")) == ""

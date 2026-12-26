@@ -1816,9 +1816,22 @@ def _doc_blocks(text: str) -> Iterator[list[ast.stmt]]:
 
 def _read(path: Path, limit: int = 1_500_000) -> str:
     try:
-        return "" if path.stat().st_size > limit else path.read_text("utf-8", "replace")
-    except OSError:
+        seen = path.stat()
+        if not stat.S_ISREG(seen.st_mode) or seen.st_size > limit:
+            return ""
+        return path.read_text("utf-8", "replace")
+    except (OSError, ValueError):
         return ""
+
+
+def _below(base: Path, *parts: str) -> Path | None:
+    """``base/parts`` when it really lies there. Test names come out of the
+    sandbox, so an absolute one, ``..`` or a link must not lead elsewhere."""
+    try:
+        path = base.joinpath(*parts)
+        return path if path.resolve().is_relative_to(base.resolve()) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 @functools.lru_cache(maxsize=2000)
@@ -2908,11 +2921,13 @@ def _test_scripts(pair: Pair, broken: dict[str, dict]) -> list[_Script]:
     scripts: dict[str, _Script] = {}
     for test, row in broken.items():
         file, *dotted = test.split("[")[0].split("::")
-        path, other = source / file, pair.new.source / file
+        path, other = _below(source, file), _below(pair.new.source, file)
         parts = Path(file).parts
-        if parts[0] == "_site":
-            path = inside[parts[1]].joinpath(*parts[2:])
-            other = after.get(parts[1], inside[parts[1]]).joinpath(*parts[2:])
+        if len(parts) > 2 and parts[0] == "_site" and parts[1] in inside:
+            path = _below(inside[parts[1]], *parts[2:])
+            other = _below(after.get(parts[1], inside[parts[1]]), *parts[2:])
+        if path is None or other is None:
+            continue
         tree = _parse(path)
         func, around = _find_test(tree, dotted)
         if tree is None or func is None:
@@ -2922,7 +2937,8 @@ def _test_scripts(pair: Pair, broken: dict[str, dict]) -> list[_Script]:
             continue  # removed on purpose, together with the behaviour
         same = ast.dump(twin) == ast.dump(func)
         lines = _read(path).splitlines()
-        line = lines[row["line"] - 1].strip() if 0 < row.get("line", 0) <= len(lines) else ""
+        at = row.get("line", 0)
+        line = lines[at - 1].strip() if isinstance(at, int) and 0 < at <= len(lines) else ""
         if not same and (not line or line not in ast.unparse(twin) and line not in _segment(other, twin)):
             continue  # the author changed what this test expects
         package = [p for p in Path(file).parts[:-1] if p != "_site"]
