@@ -170,6 +170,12 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- A nested Git repository an agent creates is no longer lost (#336). A patch
+  holds only its commit id, so the run ended `Completed` and `syncmill apply`
+  left an empty directory. `run` and the final node of `workflow run` now fail,
+  keep the workspace and name its path. An isolated session's checkpoint,
+  `room round --lineage branch-from` and every apply refuse such a result, and
+  leave your checkout and the nested files as they were.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the
   workspace, and the error names its path.

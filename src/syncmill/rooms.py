@@ -73,6 +73,8 @@ from syncmill.worktree import (
     fingerprint_matches,
     like_stored,
     KEPT_DIR,
+    NESTED_REPOSITORY,
+    patch_adds_gitlink,
     patch_has_gitlink,
     kept_checkouts,
     rebuild_worktree,
@@ -5139,6 +5141,9 @@ class RoomCoordinator:
         problem = _branch_tree_problem(tree, round_number, rows)
         if problem is not None:
             raise RoomError(f"cannot branch from {base_candidate_id}: {problem}")
+        # Branching deletes the worktree that holds the nested repository's files.
+        if patch_adds_gitlink(self.store.load_candidate(base_candidate_id)["patch"] or b""):
+            raise RoomError(f"cannot branch from {base_candidate_id}: {NESTED_REPOSITORY}")
         return tree
 
     def _continued_parents(self, room: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
@@ -6429,6 +6434,11 @@ class RoomCoordinator:
             patch = candidate["patch"]
             if not patch:
                 raise RoomError("selected candidate has no patch to apply")
+            if patch_adds_gitlink(patch):
+                # Before the run artifact exists, so the room stays usable.
+                raise RoomError(
+                    f"cannot apply {room['selected_candidate_id']}: {NESTED_REPOSITORY}"
+                )
             if verify and self.config.gate.commands:
                 members = room.get("members")
                 self.last_verify_notice = verify_settings_notice(

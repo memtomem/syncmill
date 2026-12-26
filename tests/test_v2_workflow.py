@@ -65,6 +65,7 @@ def _pending_artifact(
     *,
     artifact_root: Path | None = None,
     project_id: str = "project-1",
+    patch: str | None = None,
 ):
     store = ArtifactStore(artifact_root or tmp_path / "artifacts", project_id)
     task = Task(prompt="make winner")
@@ -87,7 +88,7 @@ def _pending_artifact(
         exit_code=0,
         duration_seconds=0.1,
         files_changed=["winner.txt"],
-        patch=_NEW_FILE_PATCH,
+        patch=_NEW_FILE_PATCH if patch is None else patch,
     )
     artifact = store.save(
         run_id=run_id,

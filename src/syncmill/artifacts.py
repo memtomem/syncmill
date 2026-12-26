@@ -42,7 +42,9 @@ from syncmill.worktree import (
     WorkspaceError,
     _run_git,
     capture_repository_snapshot,
+    NESTED_REPOSITORY,
     git_apply_argv,
+    patch_adds_gitlink,
     fingerprint_matches,
     fingerprint_version,
 )
@@ -1489,6 +1491,9 @@ class ArtifactStore:
                 "working tree changed since the run; review the diff and rerun"
             )
         patch_data = self.patch(run_id)
+        if patch_adds_gitlink(patch_data):
+            # git would exit 0 and leave an empty directory (#336).
+            raise ArtifactError(f"run {run_id} cannot be applied: {NESTED_REPOSITORY}")
         check_apply = _run_patch_git(
             patch_data,
             git_apply_argv("--check"),

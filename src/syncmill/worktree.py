@@ -301,6 +301,25 @@ def patch_has_gitlink(patch: bytes) -> bool:
     return _GITLINK_HEADER.search(patch) is not None
 
 
+_ADDED_GITLINK = re.compile(
+    rb"^(?:new file mode 160000|new mode 160000|index [0-9a-f]+\.\.[0-9a-f]+ 160000)$",
+    re.MULTILINE,
+)
+
+#: Why a result with a nested repository is stopped before its worktree goes.
+NESTED_REPOSITORY = (
+    "the changes include a nested Git repository, and a patch holds only its "
+    "commit id, not its files"
+)
+
+
+def patch_adds_gitlink(patch: bytes) -> bool:
+    """Whether applying ``patch`` should bring in a nested repository's files,
+    which it does not hold: Git would leave an empty directory and exit 0. A
+    deleted gitlink needs no files."""
+    return _ADDED_GITLINK.search(patch) is not None
+
+
 def capture_changes(
     workdir: Path, base_commit: str | None = None, *, git_dir: Path | None
 ) -> CapturedChanges:

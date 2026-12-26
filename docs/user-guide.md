@@ -396,6 +396,12 @@ it could not be written, for example on a full disk, the error says
 store itself, which a finished run also does automatically under
 `[runs] keep_last`.
 
+A patch cannot hold the files of a Git repository nested inside your project. If an
+agent creates one with a commit (`git init`, a clone, some project generators), the run
+fails with `the changes include a nested Git repository` and keeps its workspace. Copy
+the files from the path in the error, or run the task again and ask for no nested
+repository.
+
 If `syncmill apply` (or a detached `apply --detach` worker) is killed mid-apply,
 the run is left `applying`. `syncmill recover` reconciles it from the receipt,
 patch digest, and source fingerprint: a completed apply is finished, an

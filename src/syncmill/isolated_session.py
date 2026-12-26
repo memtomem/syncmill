@@ -35,7 +35,9 @@ from syncmill.session import (
 from syncmill.worktree import (
     PatchCaptureError,
     WorkspaceError,
+    NESTED_REPOSITORY,
     capture_changes,
+    patch_adds_gitlink,
     Worktree,
     WorktreePool,
     capture_repository_snapshot,
@@ -109,6 +111,11 @@ def _strict_checkpoint_patch(
         raise IsolatedSessionError(str(exc)) from exc
     except WorkspaceError as exc:
         raise IsolatedSessionError(f"isolated worktree Git binding is invalid: {exc}") from exc
+    if patch_adds_gitlink(changes.patch.encode("utf-8", errors="surrogateescape")):
+        raise IsolatedSessionError(
+            f"{NESTED_REPOSITORY}. Copy it out of {workdir}, or remove its .git "
+            "directory, then checkpoint again"
+        )
     return list(changes.files), changes.patch
 
 
