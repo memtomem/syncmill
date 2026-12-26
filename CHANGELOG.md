@@ -170,6 +170,11 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- `syncmill apply` no longer treats the source as untouched when `git apply`
+  fails partway, for example on a Git LFS file whose content is missing or on a
+  full disk (#335). It now checks the source: if it changed and could not be
+  restored, the run needs recovery instead of staying `pending`, and the error
+  names the `syncmill recover` command.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the
   workspace, and the error names its path.

@@ -65,6 +65,7 @@ def _pending_artifact(
     *,
     artifact_root: Path | None = None,
     project_id: str = "project-1",
+    patch: str | None = None,
 ):
     store = ArtifactStore(artifact_root or tmp_path / "artifacts", project_id)
     task = Task(prompt="make winner")
@@ -87,7 +88,7 @@ def _pending_artifact(
         exit_code=0,
         duration_seconds=0.1,
         files_changed=["winner.txt"],
-        patch=_NEW_FILE_PATCH,
+        patch=_NEW_FILE_PATCH if patch is None else patch,
     )
     artifact = store.save(
         run_id=run_id,
@@ -846,6 +847,37 @@ def _timeout_cp(argv) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(
         argv, 124, "", f"git command timed out after 600.0s: {' '.join(argv)}"
     )
+
+
+def test_a_git_apply_that_fails_halfway_is_not_reported_as_untouched(
+    monkeypatch, tmp_path: Path
+):
+    """A filter that cannot restore a file (Git LFS without the object) makes
+    git fail after it emptied the file, although ``--check`` passed."""
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitattributes").write_text("*.bin filter=broken\n")
+    (repo / "a.bin").write_text("mine\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "bin")
+    for key, value in (("clean", "cat"), ("smudge", "echo no object >&2; false"),
+                       ("required", "true")):
+        _git(repo, "config", f"filter.broken.{key}", value)
+    store, _ = _pending_artifact(
+        tmp_path,
+        repo,
+        patch=(
+            "diff --git a/a.bin b/a.bin\n--- a/a.bin\n+++ b/a.bin\n"
+            "@@ -1 +1 @@\n-mine\n+agent\n"
+        ),
+    )
+
+    with pytest.raises(ArtifactRecoveryRequired, match="git apply failed and") as exc:
+        store.apply("run-1", repo, repository_fingerprint(repo))
+
+    assert (repo / "a.bin").read_text() == ""  # what git left behind
+    assert exc.value.source_changed is True
+    assert "no object" in str(exc.value)
+    assert store.load("run-1").manifest["state"] == "applying"
 
 
 def test_git_apply_timeout_with_unchanged_source_restores_pending(
