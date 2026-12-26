@@ -2479,6 +2479,24 @@ def _retain_for_recovery(pool: WorktreePool) -> str:
     )
 
 
+@contextlib.contextmanager
+def _keep_workspace_unless_saved(pool: WorktreePool, node_id: str) -> Iterator[None]:
+    """Keep the workspace when writing or recording a finished node fails.
+
+    Its worktrees can hold the only copy of that node's work, and of the nodes
+    that ran beside it and are saved after it. A lost lease is not a failed
+    write: the run was cancelled or taken over, and nothing is kept."""
+    try:
+        yield
+    except WorkflowLeaseLost:
+        raise
+    except Exception as exc:
+        raise WorkflowError(
+            f"could not save the result of node {node_id!r} "
+            f"({_retain_for_recovery(pool)}): {type(exc).__name__}: {exc}"
+        ) from exc
+
+
 class WorkflowCoordinator:
     """Supervisor-owned planning/execution facade for native workflows."""
 
@@ -3813,13 +3831,14 @@ class WorkflowCoordinator:
                             "node changed-file count exceeds "
                             f"workflow.max_changed_files; {_retain_for_recovery(pool)}"
                         )
-                    output_path, patch_path = self.store.save_node_result(
-                        workflow_id,
-                        node.id,
-                        result,
-                        lease_id=lease_id,
-                        attempt=marked.manifest["nodes"][node.id]["attempts"],
-                    )
+                    with _keep_workspace_unless_saved(pool, node.id):
+                        output_path, patch_path = self.store.save_node_result(
+                            workflow_id,
+                            node.id,
+                            result,
+                            lease_id=lease_id,
+                            attempt=marked.manifest["nodes"][node.id]["attempts"],
+                        )
 
                     def finish_node(
                         manifest: dict[str, Any],
@@ -3853,7 +3872,8 @@ class WorkflowCoordinator:
                         node_state["bundle_sha256"] = commit["bundle_sha256"]
                         return manifest, state
 
-                    self.store.mutate(workflow_id, finish_node, lease_id=lease_id)
+                    with _keep_workspace_unless_saved(pool, node.id):
+                        self.store.mutate(workflow_id, finish_node, lease_id=lease_id)
         except BaseException as exc:
             if isinstance(exc, WorkflowLeaseLost):
                 # This run no longer owns the workflow: an operator cancelled

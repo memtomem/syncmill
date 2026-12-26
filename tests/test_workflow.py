@@ -3207,9 +3207,26 @@ def _too_many_files(monkeypatch, config):
     config.workflow.max_changed_files = 1
 
 
+def _node_save_fails(monkeypatch, config):
+    """A disk that fills up while the final node's bundle is written."""
+    real = workflow_module._atomic_write
+
+    def full_disk(path, *args, **kwargs):
+        if path.name == "winner.patch" and path.parent.parent.name == "final":
+            raise OSError(28, "No space left on device: " + "x" * 2000)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(workflow_module, "_atomic_write", full_disk)
+
+
 @pytest.mark.parametrize(
     "breakage",
-    [_node_capture_raises, _final_node_has_files_but_no_patch, _too_many_files],
+    [
+        _node_capture_raises,
+        _final_node_has_files_but_no_patch,
+        _too_many_files,
+        _node_save_fails,
+    ],
 )
 @pytest.mark.parametrize("marked", [True, False])
 def test_a_workflow_error_says_whether_the_kept_workspace_is_safe(
@@ -3243,6 +3260,89 @@ def test_a_workflow_error_says_whether_the_kept_workspace_is_safe(
     monkeypatch.setattr(worktree_module, "_process_is_alive", lambda pid: False)
     swept = worktree_module.sweep_orphaned_workspaces(workspaces)
     assert swept == (0 if marked else 1)
+
+
+def test_a_failed_node_save_keeps_the_nodes_files(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    _node_save_fails(monkeypatch, config)
+
+    with pytest.raises(WorkflowError, match="could not save the result of node 'final'"):
+        coordinator.run(planned.workflow_id)
+
+    kept = (tmp_path / "workspaces").glob("*/worktrees/*/implemented.txt")
+    assert [path.read_text() for path in kept] == ["integrated\n"]
+    assert coordinator.store.load(planned.workflow_id).state == "recovery_required"
+
+
+class _ParallelWriters(PlannedWorkflowAgent):
+    """Every node but the planner writes a file named after its prompt."""
+
+    async def aexecute(self, prompt: str, workdir: Path, timeout: int) -> TaskResult:
+        if prompt.startswith("You are planning a SyncMill native workflow"):
+            return self.execute(prompt, workdir, timeout)
+        for name in ("left", "right"):
+            if f"Write {name}." in prompt:
+                (workdir / f"{name}.txt").write_text(name)
+        return self._result("done")
+
+
+def test_a_node_that_cannot_be_recorded_keeps_the_work_of_its_batch(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """The nodes of a batch all finish before the first one is saved."""
+    goal = "Implement one integrated change"
+    nodes = [
+        {"id": name, "agent": "claude", "prompt": f"Write {name}."}
+        for name in ("left", "right")
+    ]
+    nodes.append(
+        {"id": "final", "agent": "claude", "prompt": "Join.", "needs": ["left", "right"]}
+    )
+    spec = {"schema_version": 1, "goal": goal, "nodes": nodes, "final_node": "final"}
+    coordinator = WorkflowCoordinator(
+        _config(git_repo, tmp_path),
+        FakeRegistry([_ParallelWriters(goal, "claude", spec)]),
+    )
+    planned = coordinator.plan(goal)
+    real = coordinator.store.mutate
+
+    def full_disk(workflow_id, callback, **kwargs):
+        if callback.__name__ == "finish_node":
+            raise sqlite3.OperationalError("database or disk is full")
+        return real(workflow_id, callback, **kwargs)
+
+    monkeypatch.setattr(coordinator.store, "mutate", full_disk)
+    with pytest.raises(WorkflowError, match="retained for recovery at"):
+        coordinator.run(planned.workflow_id)
+
+    kept = (tmp_path / "workspaces").glob("*/worktrees/*/*.txt")
+    assert {"left.txt", "right.txt"} <= {path.name for path in kept}
+
+
+def test_a_node_save_refused_by_a_lost_lease_keeps_no_workspace(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    goal = "Implement one integrated change"
+    config = _config(git_repo, tmp_path)
+    coordinator = WorkflowCoordinator(config, FakeRegistry([WorkflowAgent(goal)]))
+    planned = coordinator.plan(goal)
+    refused = []
+
+    def lost(*args, **kwargs):
+        refused.append(1)
+        raise WorkflowLeaseLost("claimed elsewhere")
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", lost)
+    with pytest.raises(WorkflowLeaseLost):
+        coordinator.run(planned.workflow_id)
+
+    assert refused == [1]
+    assert list((tmp_path / "workspaces").iterdir()) == []
 
 
 @pytest.mark.parametrize("failing", ["mutate", "execution"])
