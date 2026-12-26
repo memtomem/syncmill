@@ -438,3 +438,31 @@ def test_continue_reports_progress_and_explains_a_ctrl_c(monkeypatch, repo, tmp_
     assert "[syncmill] claude started (limit 45 min)" in result.stderr
     (workspace,) = (tmp_path / "ws").iterdir()
     assert _command(result.stderr) == ["recover", "--discard", workspace.name]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_failed_save_says_whether_the_kept_workspace_is_safe(
+    monkeypatch, repo, tmp_path, marked
+):
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == worktree_module._RECOVERY_MARKER and not marked:
+            raise OSError(28, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    def fail_save(self, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    _agents(monkeypatch, FakeAgent("claude"))
+    monkeypatch.setattr("syncmill.artifacts.ArtifactStore.save", fail_save)
+    monkeypatch.setattr(Path, "write_text", full_disk)
+
+    result = CliRunner().invoke(cli, ["run", "p"])
+
+    assert result.exit_code == 1
+    (workspace,) = (tmp_path / "ws").iterdir()
+    lines = result.output.splitlines()
+    at = lines.index(f"[syncmill] recovery workspace retained: {workspace}")
+    after = lines[at + 1:at + 2]
+    assert (after == [f"[syncmill] {worktree_module.COPY_NOW}"]) is not marked

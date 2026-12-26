@@ -246,6 +246,46 @@ def test_a_workspace_without_its_marker_is_not_called_safe(run, monkeypatch, tmp
     assert W.sweep_orphaned_workspaces(tmp_path / "workspaces") == 1
 
 
+def _save_fails(monkeypatch):
+    def fail(self, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(ArtifactStore, "save", fail)
+
+
+def _winner_capture_fails(monkeypatch):
+    def fail(*args, **kwargs):
+        raise W.PatchCaptureError("no capture")
+
+    monkeypatch.setattr("syncmill.strategies.base.capture_changes", fail)
+
+
+@pytest.mark.parametrize("breakage", [_save_fails, _winner_capture_fails])
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_lost_result_says_whether_its_workspace_is_safe(
+    run, monkeypatch, tmp_path, breakage, marked
+):
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == ".syncmill-recovery" and not marked:
+            raise OSError("No space left on device")
+        return real(self, *args, **kwargs)
+
+    breakage(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", full_disk)
+        result = run([Writer("codex", ok=True)])
+    (workspace,) = run.workspaces
+    assert result.status is TaskStatus.FAILED
+    expected = f"recovery workspace: {workspace}"
+    if not marked:
+        expected += f". {W.COPY_NOW}"
+    assert result.error.endswith(expected)
+    monkeypatch.setattr(W, "_process_is_alive", lambda pid: False)
+    assert W.sweep_orphaned_workspaces(tmp_path / "workspaces") == (0 if marked else 1)
+
+
 def test_a_run_pruned_meanwhile_is_not_recreated(run, monkeypatch):
     real = ArtifactStore.keep_stopped
 

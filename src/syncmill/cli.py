@@ -201,6 +201,7 @@ from syncmill.terminal import (
 )
 from syncmill.worktree import (
     _RECOVERY_MARKER,
+    COPY_NOW,
     WorkspaceError,
     _run_git,
     capture_repository_snapshot,
@@ -208,6 +209,7 @@ from syncmill.worktree import (
     discard_retained_workspace,
     fingerprint_matches,
     list_retained_workspaces,
+    recovery_recorded,
     sweep_orphaned_workspaces,
 )
 from syncmill.workflow import (
@@ -2688,7 +2690,7 @@ def _explain_interrupt(supervisor: Supervisor, repo: str | None) -> None:
         err=True,
     )
     if not kept:
-        echo("Copy what you need now: a later run may delete it.", err=True)
+        echo(COPY_NOW, err=True)
         return
     options = ["--discard", workspace.name]
     if repo is not None:
@@ -5815,6 +5817,8 @@ def run(
                 f"{_shown(recovery_workspace)}",
                 fg="yellow",
             )
+            if not recovery_recorded(recovery_workspace):
+                secho(f"[syncmill] {COPY_NOW}", fg="yellow")
         if exit_code != 0:
             sys.exit(exit_code)
     except KeyboardInterrupt:
