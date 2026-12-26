@@ -201,7 +201,7 @@ def test_what_does_not_reproduce_is_dropped(pair):
     )
     assert report.answer == "no_break_found"
     assert report.breaks == report.unclear == report.intended == ()
-    assert "No accidental break found" in check.answer_sentence(report)
+    assert "No break that ordinary use would hit was found" in check.answer_sentence(report)
     assert "Lists fail" not in check.render(report)
 
 
@@ -367,12 +367,22 @@ def finding(title, severity=1, confidence=0.5, judgement="accidental", cause="",
     return Finding(seen, Verdict(judgement, "r", severity), cause)
 
 
-def test_ranking_is_severity_times_confidence():
+def test_ranking_is_severity_then_confidence():
     folded = check.fold([
         finding("rare", 1, 1.0, error="a"), finding("common", 3, 0.5, error="b"),
         finding("doubtful", 3, 0.1, error="c"),
     ])
-    assert titles(folded) == ["common", "rare", "doubtful"]
+    assert titles(folded) == ["common", "doubtful", "rare"]
+
+
+def test_a_rare_accident_is_listed_and_does_not_fail_the_check(pair):
+    rare = VERDICTS | {"for x in": ("accidental", 1, "slices its input", NONE)}
+    judge = Hunter("codex", [], rare)
+    report = check.start(pair, options(Hunter("claude", FOUND), judge), tools())
+    assert report.answer == "no_break_found" and not report.breaks
+    assert "Generators are refused" in titles(report.minor)
+    assert "Smaller breaks" in check.render(report)
+    assert "rare break" in check.answer_sentence(report)
 
 
 def test_folding_needs_the_same_cause_and_the_same_judgement():

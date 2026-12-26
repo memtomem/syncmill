@@ -135,4 +135,5 @@ class CheckReport:
     intended: tuple[Finding, ...]
     tried: dict[str, int] = field(default_factory=dict)  # what was run, by kind
     notes: tuple[str, ...] = ()  # what was NOT covered, one line each
+    minor: tuple[Finding, ...] = ()  # accidents too rare to stop a release
     schema_version: int = REPORT_SCHEMA_VERSION

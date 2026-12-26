@@ -234,11 +234,18 @@ OLD but nobody says so, or the script uses the package in a way nobody promised.
 Do not call something intended because it follows logically from the code change: \
 every accident does. Do not call something accidental only because it differs.
 
-`severity`, by how common the use is, not by how bad the error looks:
-3 = common use of a main feature; many projects break on upgrade
-2 = ordinary use of a less central feature, or a silent wrong result in a rarer case
-1 = unusual but legitimate use; a few projects would notice
-0 = nobody would notice, or no real code does this
+Then settle how common the use is, in this order:
+- `program`: name a kind of real program that contains this code for its own reasons, \
+such as "a web app reading its settings file". Leave it empty when you can only think \
+of a test written to show the difference.
+- `rare`: list each uncommon thing the script needs before it shows the difference: an \
+unusual option, value, subclass, patch, internal name, damaged input, or two features \
+combined. Plain use of a public function with ordinary values needs none.
+- `severity`: 3 = common use of a main feature, many projects break on upgrade. \
+2 = ordinary use of a less central feature, nothing in `rare`, or silently wrong or lost \
+data after one rare thing. 1 = legitimate use that needs one rare thing. 0 = needs two or \
+more rare things together, or no program does it.
+Judge the use, not how bad the error looks. Most differences between two releases are 0 or 1.
 
 `cause`: a short label for the edit in NEW that produces the difference. Use the same \
 label for two scripts exactly when one fix would repair both.
@@ -255,6 +262,8 @@ Reply with one JSON object and nothing after it, one entry per script:
    "maintainer_reply": "one or two sentences",
    "evidence": {{"where": "announcement | new-tests | old-version | none", "quote": ""}},
    "judgement": "accidental | intended | unclear",
+   "program": "kind of program, or empty",
+   "rare": ["each uncommon thing it needs"],
    "severity": 0,
    "cause": "short label",
    "reason": "one plain sentence for the report"}}
@@ -946,6 +955,17 @@ def evidence_holds(pair: Pair, where: str, quote: str) -> bool:
     return False
 
 
+def _severity(entry: dict) -> int:
+    """The stated severity, held to what the judge wrote to justify it: a script
+    no real program contains, or one that needs two rare things at once, may be
+    listed but never stops a release."""
+    severity = int(min(3, max(0, _number(entry.get("severity"), 0))))
+    rare = entry.get("rare")
+    unlikely = isinstance(rare, list) and sum(bool(str(r).strip()) for r in rare) > 1
+    nobody = "program" in entry and not str(entry["program"] or "").strip()
+    return min(severity, 1) if unlikely or nobody else severity
+
+
 def parse_verdicts(
     output: str, observations: Sequence[Observation], pair: Pair, by: str = ""
 ) -> list[Judged | None]:
@@ -965,7 +985,7 @@ def parse_verdicts(
         }:
             continue
         reason = _one_line(entry.get("reason") or entry.get("maintainer_reply") or "", 500)
-        severity = int(min(3, max(0, _number(entry.get("severity"), 0))))
+        severity = _severity(entry)
         if judgement == "intended":
             evidence = entry.get("evidence")
             evidence = evidence if isinstance(evidence, dict) else {}

@@ -200,6 +200,10 @@ class CheckConfig(BaseModel):
     # order. A name here is used for every judgement.
     judge_agent: str | None = None
     max_judged: int = Field(default=40, ge=1, le=400)
+    # The severity from which an accident makes the answer "breaks" (exit code 1):
+    # 3 common use, 2 ordinary use, 1 unusual but legitimate use. Milder ones are
+    # listed as smaller breaks.
+    fail_severity: int = Field(default=2, ge=1, le=3)
     replay_runs: int = Field(default=3, ge=2, le=10)
     replay_jobs: int = Field(default=4, ge=1, le=64)
 

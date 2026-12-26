@@ -594,16 +594,15 @@ def _judge(
     return results
 
 
-def _score(finding: Finding) -> float:
-    return finding.verdict.severity * max(0.05, finding.observation.probe.confidence)
-
-
 def fold(findings: Sequence[Finding]) -> list[Finding]:
-    """Findings ranked by severity times confidence, those with one cause shown
+    """Findings ranked by severity, then confidence, those with one cause shown
     as one. Only findings judged alike are folded: an announced change and an
     accident may come from the same edit."""
     ranked = sorted(
-        findings, key=lambda f: (-_score(f), -f.verdict.severity, f.observation.probe.title)
+        findings,
+        key=lambda f: (
+            -f.verdict.severity, -f.observation.probe.confidence, f.observation.probe.title
+        ),
     )
     leaders: list[Finding] = []
     slot: dict[tuple, int] = {}
@@ -687,7 +686,10 @@ def _conclude(
         work.problems.append(
             "None of the scripts worked on the old version, so nothing was compared"
         )
-    breaks = group(lambda v: v.judgement == "accidental" and v.severity > 0)
+    bar = options.config.fail_severity
+    # Folded together first: a rare form of a common break belongs to that break.
+    accidents = group(lambda v: v.judgement == "accidental" and v.severity > 0)
+    breaks = tuple(f for f in accidents if f.verdict.severity >= bar)
     read = sum(check_hunt.is_hunt_answer(_read_answer(root, t["id"])[1]) for t in tasks)
     shortened = sum(bool(t.get("shortened")) for t in tasks)
     if shortened and hunting:
@@ -714,6 +716,7 @@ def _conclude(
             lambda v: v.judgement == "unclear" or (v.judgement == "accidental" and not v.severity)
         ),
         intended=group(lambda v: v.judgement == "intended"),
+        minor=tuple(f for f in accidents if f.verdict.severity < bar),
         tried=_tried(work.scans, scanned, hunted, read),
         notes=tuple(dict.fromkeys((*work.problems, *work.notes))),
     )
@@ -901,22 +904,23 @@ def answer_sentence(report: CheckReport) -> str:
         why = next(iter(report.notes), "a step is missing").rstrip(".")
         return (
             f"The check of {report.name} {old} to {new} did not finish, and what it covered "
-            f"shows no accidental break ({why})."
+            f"shows no such break ({why})."
             if not report.unclear
             else f"The check of {report.name} {old} to {new} did not finish: "
             f"{_count(len(report.unclear), 'reproduced difference')} not settled."
         )
-    also = (
-        f"; {_count(len(report.unclear), 'other difference')} listed below for you to decide"
-        if report.unclear
-        else ""
-    )
+    listed = [
+        _count(len(group), noun)
+        for group, noun in ((report.minor, "rare break"), (report.unclear, "open difference"))
+        if group
+    ]
+    also = f"; {' and '.join(listed)} listed below" if listed else ""
     basis = ", ".join(
         f"{name}: {report.tried[name]:,}" for name in (_READ, _SAME, _DIFFERS)
         if report.tried.get(name)
     )
     return (
-        f"No accidental break found in {report.name} {old} to {new}"
+        f"No break that ordinary use would hit was found in {report.name} {old} to {new}"
         f"{f' ({basis})' if basis else ''}{also}."
     )
 
@@ -984,6 +988,12 @@ def render(report: CheckReport, *, markdown: bool = True) -> str:
         for number, finding in enumerate(report.breaks, 1):
             out += heading(3, f"{number}. {inline(finding.observation.probe.title)}")
             out += [f"How common: {_SEVERITY[finding.verdict.severity]}.", "", *details(finding)]
+    if report.minor:
+        out += heading(2, "Smaller breaks")
+        out += ["Accidents too, but only unusual code would notice. They do not change the answer."]
+        for finding in report.minor:
+            out += heading(3, inline(finding.observation.probe.title))
+            out += details(finding)
     if report.unclear:
         out += heading(2, "Different, and not counted as a break")
         out += ["These reproduced too. Nobody could show that they were meant, or that anyone "

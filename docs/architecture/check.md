@@ -42,8 +42,12 @@ prepare both versions        check_env.py       two environments, one set of dep
 - **"Intended" needs a quotation** from the announcement, from a test the author
   changed for the new version, or from a warning in the old one, and a program looks
   the quotation up. Without it the difference is `unclear`.
-- **Only `accidental` with a severity above 0 makes the answer "breaks".**
-  `unclear` and `intended` are listed and never change the exit code to 1.
+- **Only an accident that ordinary use would hit makes the answer "breaks"**
+  (`[check] fail_severity`, default 2). Rarer accidents are listed as smaller breaks;
+  `unclear` and `intended` are listed too. None of these changes the exit code to 1.
+  The judge must name a kind of program that contains the code and list the rare things
+  it needs. `_severity` caps the severity when no program is named or two rare things
+  must coincide.
 - **Exit codes:** 0 no accidental break found, 1 breaks, 2 not finished. An error
   is always 2, because 1 already means something. A check in which no script worked
   on the old version, or whose differences nobody judged, is not finished.

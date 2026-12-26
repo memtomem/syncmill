@@ -84,7 +84,7 @@ def test_nothing_found_exits_0(world):
     world["scanners"] = ()
     result = invoke(*PACKAGE)
     assert result.exit_code == 0, result.output
-    assert "No accidental break found" in result.stdout
+    assert "No break that ordinary use would hit was found" in result.stdout
 
 
 def test_a_failed_preparation_exits_2(world, monkeypatch):

@@ -228,7 +228,7 @@ Rules that must hold:
 Rules that must hold:
 
 - **A claim is never evidence; absence is never proof.** Agents and scanners only propose scripts. A finding is a script that works on old and differs on new on every replay. Reports say what was tried, never "safe".
-- **Hunting and judging are separate prompts.** Hunters report everything; the judge never sees their confidence. `intended` needs a quotation that a program finds, otherwise `unclear`. Only `accidental` with severity above 0 gives exit code 1; every error is 2.
+- **Hunting and judging are separate prompts.** Hunters report everything; the judge never sees their confidence. `intended` needs a quotation that a program finds, otherwise `unclear`. Only `accidental` at `[check] fail_severity` (2) or above gives exit code 1; every error is 2.
 - **Strangers' code runs only through `check_sandbox`** (no network, no home, one writable directory), builds included; no sandbox, no check. The user's checkout is only read. Text from the compared code is fenced as data.
 - Tests are hermetic: fake agents and fake preparation; the sandbox tests use harmless local scripts.
 

@@ -326,3 +326,16 @@ def test_a_warning_in_the_old_version_counts(tmp_path):
 )
 def test_unreadable_verdicts_stay_open(pair, text):
     assert check_hunt.parse_verdicts(text, [seen()], pair) == [None]
+
+
+@pytest.mark.parametrize(
+    ("extra", "severity"),
+    [
+        ({}, 3),
+        ({"program": "a web app", "rare": ["one odd option"]}, 3),
+        ({"program": "a web app", "rare": ["one odd option", "a subclass"]}, 1),
+        ({"program": " ", "rare": []}, 1),
+    ],
+)
+def test_severity_is_held_to_its_own_justification(extra, severity):
+    assert check_hunt._severity({"severity": 3, **extra}) == severity
