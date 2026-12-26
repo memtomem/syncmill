@@ -3345,6 +3345,287 @@ def test_a_node_save_refused_by_a_lost_lease_keeps_no_workspace(
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
+class _InterruptedWriter(WorkflowAgent):
+    """The final node writes its file, then the interrupt lands on it."""
+
+    before = staticmethod(lambda: None)
+
+    async def aexecute(self, prompt: str, workdir: Path, timeout: int) -> TaskResult:
+        result = await super().aexecute(prompt, workdir, timeout)
+        if "This is the final node" in prompt:
+            self.before()
+            raise KeyboardInterrupt
+        return result
+
+
+def _interrupt_in_agent(monkeypatch, coordinator, before):
+    agent = _InterruptedWriter("g")
+    agent.before = before
+    coordinator.registry = FakeRegistry([agent])
+
+
+def _interrupt_in_gate(monkeypatch, coordinator, before):
+    class Gate:
+        def evaluate(self, worktree):
+            before()
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(workflow_module, "build_gate", lambda *a, **k: Gate())
+
+
+def _interrupt_in_save(monkeypatch, coordinator, before):
+    real = coordinator.store.save_node_result
+
+    def save(workflow_id, node_id, *args, **kwargs):
+        if node_id == "final":
+            before()
+            raise KeyboardInterrupt
+        return real(workflow_id, node_id, *args, **kwargs)
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", save)
+
+
+def _planned(git_repo: Path, tmp_path: Path):
+    goal = "Implement one integrated change"
+    coordinator = WorkflowCoordinator(
+        _config(git_repo, tmp_path), FakeRegistry([WorkflowAgent(goal)])
+    )
+    return coordinator, coordinator.plan(goal).workflow_id
+
+
+def _set_row(coordinator, workflow_id: str, **values) -> None:
+    """Change a running workflow's row the way another process would."""
+    with sqlite3.connect(coordinator.store.db_path) as connection:
+        for column, value in values.items():
+            connection.execute(
+                f"UPDATE workflows SET {column}=? WHERE workflow_id=?",
+                (value, workflow_id),
+            )
+
+
+def _kept_work(tmp_path: Path) -> list[str]:
+    files = (tmp_path / "workspaces").glob("*/worktrees/*/implemented.txt")
+    return [path.read_text() for path in files]
+
+
+@pytest.mark.parametrize("cancelling", [False, True])
+@pytest.mark.parametrize(
+    "interrupt", [_interrupt_in_agent, _interrupt_in_gate, _interrupt_in_save]
+)
+def test_an_interrupt_keeps_work_that_is_not_saved(
+    git_repo: Path, tmp_path: Path, monkeypatch, interrupt, cancelling
+):
+    """Ctrl-C and `workflow cancel` mark the row first; the TUI only signals."""
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+
+    def before():
+        if cancelling:
+            _set_row(coordinator, workflow_id, state="cancelling")
+
+    interrupt(monkeypatch, coordinator, before)
+    with pytest.raises(WorkflowError) as caught:
+        coordinator.run(workflow_id)
+
+    assert _kept_work(tmp_path) == ["integrated\n"]
+    workspaces = tmp_path / "workspaces"
+    (workspace,) = workspaces.iterdir()
+    kept = f"the workspace has been retained for recovery at {workspace}"
+    assert str(caught.value) == f"workflow interrupted by operator; {kept}"
+    record = coordinator.store.load(workflow_id)
+    assert (record.state, record.manifest["error"]) == (
+        ("cancelled", f"cancelled by operator; {kept}")
+        if cancelling
+        else ("recovery_required", f"workflow interrupted by operator; {kept}")
+    )
+    assert record.manifest["nodes"]["final"]["state"] == "interrupted"
+    monkeypatch.setattr(worktree_module, "_process_is_alive", lambda pid: False)
+    assert worktree_module.sweep_orphaned_workspaces(workspaces) == 0
+
+
+def test_an_interrupt_keeps_the_work_of_the_whole_batch(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    goal = "Implement one integrated change"
+    nodes = [
+        {"id": name, "agent": "claude", "prompt": f"Write {name}."}
+        for name in ("left", "right")
+    ]
+    nodes.append(
+        {"id": "final", "agent": "claude", "prompt": "Join.", "needs": ["left", "right"]}
+    )
+    spec = {"schema_version": 1, "goal": goal, "nodes": nodes, "final_node": "final"}
+    coordinator = WorkflowCoordinator(
+        _config(git_repo, tmp_path),
+        FakeRegistry([_ParallelWriters(goal, "claude", spec)]),
+    )
+    planned = coordinator.plan(goal)
+    real = coordinator.store.save_node_result
+
+    def save(workflow_id, node_id, *args, **kwargs):
+        if node_id == "right":
+            raise KeyboardInterrupt
+        return real(workflow_id, node_id, *args, **kwargs)
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", save)
+    with pytest.raises(WorkflowError, match="retained for recovery at"):
+        coordinator.run(planned.workflow_id)
+
+    kept = (tmp_path / "workspaces").glob("*/worktrees/*/*.txt")
+    assert {"left.txt", "right.txt"} <= {path.name for path in kept}
+
+
+@pytest.mark.parametrize("cancelling", [False, True])
+@pytest.mark.parametrize("batches_done", [0, 1])
+def test_an_interrupt_with_nothing_unsaved_keeps_no_workspace(
+    git_repo: Path, tmp_path: Path, monkeypatch, batches_done, cancelling
+):
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    real = coordinator._node_prompt
+    prompts = []
+
+    def node_prompt(*args, **kwargs):
+        if len(prompts) == batches_done:
+            if cancelling:
+                _set_row(coordinator, workflow_id, state="cancelling")
+            raise KeyboardInterrupt
+        prompts.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_node_prompt", node_prompt)
+    with pytest.raises(WorkflowError, match="^workflow interrupted by operator$"):
+        coordinator.run(workflow_id)
+
+    assert list((tmp_path / "workspaces").iterdir()) == []
+    record = coordinator.store.load(workflow_id)
+    assert (record.state, record.manifest["error"]) == (
+        ("cancelled", "cancelled by operator")
+        if cancelling
+        else ("recovery_required", "workflow interrupted by operator")
+    )
+    assert bool(record.manifest.get("finished_at")) is cancelling
+
+
+def test_a_cancel_seen_without_an_interrupt_keeps_its_own_words(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """The worker can meet a cancel in an ordinary write, before the signal."""
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    real = coordinator.store.save_node_result
+
+    def save(*args, **kwargs):
+        paths = real(*args, **kwargs)
+        manifest = coordinator.store.load(workflow_id).manifest
+        manifest["error"] = "an earlier error"
+        _set_row(
+            coordinator,
+            workflow_id,
+            state="cancelling",
+            manifest_json=json.dumps(manifest),
+        )
+        return paths
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", save)
+    record = coordinator.run(workflow_id)
+
+    assert record.state == "cancelled"
+    assert record.manifest["error"] == "cancelled by operator"
+    assert record.manifest["finished_at"]
+
+
+def test_an_interrupt_after_a_lost_lease_keeps_the_work_and_the_new_owners_row(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    _interrupt_in_gate(
+        monkeypatch,
+        coordinator,
+        lambda: _set_row(coordinator, workflow_id, lease_id="anotherowner1"),
+    )
+    with pytest.raises(WorkflowError, match="retained for recovery at"):
+        coordinator.run(workflow_id)
+
+    assert _kept_work(tmp_path) == ["integrated\n"]
+    record = coordinator.store.load(workflow_id)
+    assert record.state == "running"
+    assert record.manifest["nodes"]["final"]["state"] == "running"
+    assert "retained" not in str(record.manifest.get("error"))
+
+
+@pytest.mark.parametrize(
+    "error", [KeyboardInterrupt(), sqlite3.OperationalError("database or disk is full")]
+)
+def test_an_interrupt_keeps_the_work_when_it_cannot_be_recorded(
+    git_repo: Path, tmp_path: Path, monkeypatch, error
+):
+    """The database write fails, or a second Ctrl-C lands, after the callback."""
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    _interrupt_in_gate(monkeypatch, coordinator, lambda: None)
+    real = coordinator.store.mutate
+
+    def mutate(workflow_id, callback, **kwargs):
+        if callback.__name__ != "recover":
+            return real(workflow_id, callback, **kwargs)
+
+        def fail(manifest, state):
+            callback(manifest, state)
+            raise error
+
+        return real(workflow_id, fail, **kwargs)
+
+    monkeypatch.setattr(coordinator.store, "mutate", mutate)
+    with pytest.raises((WorkflowError, KeyboardInterrupt)) as caught:
+        coordinator.run(workflow_id)
+
+    assert _kept_work(tmp_path) == ["integrated\n"]
+    assert list((tmp_path / "workspaces").rglob(".syncmill-recovery"))
+    if not isinstance(error, KeyboardInterrupt):
+        assert str(caught.value).count("retained for recovery at") == 1
+
+
+def test_an_interrupt_warns_when_the_kept_workspace_is_not_safe(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    _interrupt_in_gate(monkeypatch, coordinator, lambda: None)
+    real = Path.write_text
+
+    def full_disk(self, *args, **kwargs):
+        if self.name == worktree_module._RECOVERY_MARKER:
+            raise OSError(28, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    with pytest.raises(WorkflowError) as caught:
+        coordinator.run(workflow_id)
+
+    assert str(caught.value).endswith(worktree_module.COPY_NOW)
+    error = coordinator.store.load(workflow_id).manifest["error"]
+    assert error.endswith(worktree_module.COPY_NOW)
+
+
+def test_a_pending_cancel_does_not_hide_the_workspace_a_failed_save_kept(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    coordinator, workflow_id = _planned(git_repo, tmp_path)
+    real = coordinator.store.save_node_result
+
+    def save(workflow_id, node_id, *args, **kwargs):
+        if node_id == "final":
+            _set_row(coordinator, workflow_id, state="cancelling")
+            raise OSError(28, "No space left on device")
+        return real(workflow_id, node_id, *args, **kwargs)
+
+    monkeypatch.setattr(coordinator.store, "save_node_result", save)
+    with pytest.raises(WorkflowError):
+        coordinator.run(workflow_id)
+
+    (workspace,) = (tmp_path / "workspaces").iterdir()
+    record = coordinator.store.load(workflow_id)
+    assert record.state == "cancelled"
+    assert record.manifest["error"].startswith("cancelled by operator; ")
+    assert f"retained for recovery at {workspace}" in record.manifest["error"]
+
+
 @pytest.mark.parametrize("failing", ["mutate", "execution"])
 @pytest.mark.parametrize(
     "error", [sqlite3.OperationalError("database or disk is full"), OSError(28, "full")]

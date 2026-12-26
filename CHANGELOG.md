@@ -170,6 +170,13 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- Stopping a workflow no longer deletes work that is not saved yet (#351).
+  Ctrl-C, `syncmill workflow cancel` and the TUI's stop used to delete the
+  workspace even when an agent had finished and only the gate was still
+  running. SyncMill now keeps it, with the partial edits of agents that were
+  still running, and `syncmill workflow status` names its path. It stays until
+  you delete it with `syncmill recover --discard`. A forced stop
+  (`workflow cancel --force`) still keeps nothing safe from cleanup.
 - `syncmill workflow run` no longer deletes a node's work when saving the
   node's result fails, for example on a full disk (#348). It now keeps the
   workspace, and the error names its path.
