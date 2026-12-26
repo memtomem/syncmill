@@ -521,6 +521,28 @@ def test_apply_team_save_validation_failure_mirrors_and_leaves_file(
     drive(scenario())
 
 
+def test_a_failed_reload_does_not_show_the_refused_value(
+    board, clock, tmp_path, monkeypatch
+):
+    async def scenario():
+        app, p = make_team_app(board, clock, tmp_path)
+        shown: list[str] = []
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            before = app._config
+            monkeypatch.setattr(app, "notify", lambda message, **_: shown.append(message))
+            p.write_text('[board]\nlease_timeout_seconds = "planted"\n', encoding="utf-8")
+            app._reload_teams()
+            assert app._config is before
+            assert shown == [app.last_team_error]
+        lines = shown[0].split("\n")
+        assert lines[0] == "config reload failed:"
+        assert "board.lease_timeout_seconds" in lines
+        assert "planted" not in shown[0]
+
+    drive(scenario())
+
+
 def test_reload_teams_survives_a_malformed_toml(board, clock, tmp_path):
     async def scenario():
         # A mid-edit malformed syncmill.toml (tomllib raises a ValueError

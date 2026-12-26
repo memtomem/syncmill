@@ -589,6 +589,30 @@ def load_config_at(path: Path) -> SyncmillConfig:
     return _ConfigAt()
 
 
+def validation_lines(error: ValidationError) -> list[str]:
+    """A pydantic report, rebuilt line by line. Its own text keeps an LF from a
+    dict key (in the location) or from a validator's message as is, and it adds
+    the refused value, which can be a secret."""
+    count = error.error_count()
+    plural = "" if count == 1 else "s"
+    lines = [f"{count} validation error{plural} for {printable_name(error.title)}"]
+    for item in error.errors(include_url=False):
+        location = ".".join(str(part) for part in item["loc"])
+        if location:
+            lines.append(printable_name(location))
+        lines.append("  " + printable_name(f"{item['msg']} [type={item['type']}]"))
+    return lines
+
+
+def config_reload_error(exc: Exception) -> str:
+    """What the TUI and the dashboard show when :func:`load_config_at` fails.
+    A pydantic report goes on the lines below the head, without the refused
+    value; anything else stays behind the head."""
+    if isinstance(exc, ValidationError):
+        return "\n".join(["config reload failed:", *validation_lines(exc)])
+    return f"config reload failed: {exc}"
+
+
 def parse_capability_specs(specs: Sequence[str]) -> dict[str, list[str]]:
     """Parse ``"agent=tok1,tok2"`` specs (the ``--capability`` flag / TEAM-pane
     field shape) into a capabilities map. Raises ``TeamFileError`` on a missing

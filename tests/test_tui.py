@@ -334,6 +334,36 @@ def test_switch_to_status_clears_focus_and_sticks(tmp_path):
     drive(scenario())
 
 
+@pytest.mark.parametrize("reload", ["_reload_config", "_retry_board"])
+def test_a_failed_reload_does_not_show_the_refused_value(tmp_path, monkeypatch, reload):
+    toml = tmp_path / "syncmill.toml"
+    app = SyncmillTuiApp(
+        SyncmillConfig(
+            board={"enabled": False}, tui={"state_dir": str(tmp_path / "state")}
+        ),
+        board=None,
+        board_error=None,
+        toml_path=toml,
+    )
+    before = app._config
+    shown: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: shown.append(message))
+
+    toml.write_text('[board]\nlease_timeout_seconds = "planted"\n', encoding="utf-8")
+    getattr(app, reload)()
+    toml.write_text("[board\n", encoding="utf-8")
+    getattr(app, reload)()
+
+    assert app._config is before
+    refused, malformed = shown
+    lines = refused.split("\n")
+    assert lines[0] == "config reload failed:"
+    assert "board.lease_timeout_seconds" in lines
+    assert "planted" not in refused
+    assert malformed.startswith("config reload failed: ")
+    assert "line 1" in malformed
+
+
 def test_retry_rebinds_board_and_job_store(tmp_path):
     old_db = tmp_path / "old.db"
     new_db = tmp_path / "new.db"
