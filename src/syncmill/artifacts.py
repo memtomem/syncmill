@@ -1586,54 +1586,63 @@ class ArtifactStore:
         except OSError as spawn_exc:
             restore_pending_before_source_mutation()
             raise ArtifactError(f"could not start git apply: {spawn_exc}") from spawn_exc
-        if apply_patch.returncode != 0:
-            # The check above passed, so git may have failed, or been killed on
-            # a timeout, halfway through writing: a full disk, or a filter such
-            # as Git LFS that cannot restore a file. Only the fingerprint can say
-            # the source is untouched; anything else leaves the manifest
-            # `applying` for `syncmill recover`.
-            timed_out = _git_timed_out(apply_patch)
-            head = "git apply timed out" if timed_out else "git apply failed"
-
-            def source_unchanged() -> bool:
-                try:
-                    return fingerprint_matches(repo_root, source_fingerprint)
-                except Exception:
-                    return False
-
-            unchanged = source_unchanged()
-            if not unchanged:
-                try:
-                    undo = _run_patch_git(
+        if _git_timed_out(apply_patch):
+            # A timed-out (group-killed) apply may have half-mutated the tree —
+            # it must NEVER take the clean "patch did not apply → restore
+            # pending" branch below over a mutated source. Attempt a bounded
+            # rollback, then let the fingerprint decide: verified-unchanged
+            # restores pending like a clean failure; anything else is the
+            # recovery-required path (the manifest stays `applying` for the
+            # reconciler / `syncmill recover`).
+            try:
+                undo = _run_patch_git(
+                    patch_data,
+                    git_apply_argv("--reverse", "--check"),
+                    cwd=str(repo_root), env=git_env, capture_output=True,
+                    text=True, timeout=_APPLY_GIT_TIMEOUT_SECONDS,
+                )
+                if undo.returncode == 0:
+                    _run_patch_git(
                         patch_data,
-                        git_apply_argv("--reverse", "--check"),
+                        git_apply_argv("--reverse"),
                         cwd=str(repo_root), env=git_env, capture_output=True,
                         text=True, timeout=_APPLY_GIT_TIMEOUT_SECONDS,
                     )
-                    if undo.returncode == 0:
-                        _run_patch_git(
-                            patch_data,
-                            git_apply_argv("--reverse"),
-                            cwd=str(repo_root), env=git_env, capture_output=True,
-                            text=True, timeout=_APPLY_GIT_TIMEOUT_SECONDS,
-                        )
-                        # The verdict, not the rollback's exit code.
-                        unchanged = source_unchanged()
-                except OSError:
-                    pass  # not rolled back
-            if not unchanged:
+            except OSError:
+                pass  # the fingerprint below is the verdict, not the rollback
+            try:
+                source_unchanged = fingerprint_matches(repo_root, source_fingerprint)
+            except Exception:
+                source_unchanged = False
+            if not source_unchanged:
+                raise ArtifactRecoveryRequired(
+                    "git apply timed out and the source could not be verified "
+                    "restored; manual recovery is required",
+                    source_changed=True,
+                )
+            restore_pending_before_source_mutation()
+            raise ArtifactError("git apply timed out; source verified unchanged")
+        if apply_patch.returncode != 0:
+            # The check above passed, so git may have failed halfway through
+            # writing: on a full disk, or in a filter that cannot restore a file,
+            # such as Git LFS without the object. Only the fingerprint can say
+            # the source is untouched. No rollback: a half-applied patch does not
+            # reverse, so anything else stays `applying` for `syncmill recover`.
+            try:
+                source_unchanged = fingerprint_matches(repo_root, source_fingerprint)
+            except Exception:
+                source_unchanged = False
+            if not source_unchanged:
                 raise command_error(
                     lambda message: ArtifactRecoveryRequired(
                         message, source_changed=True
                     ),
-                    f"{head} and the source could not be verified restored; "
-                    "manual recovery is required",
-                    "" if timed_out else apply_patch.stderr,
+                    "git apply failed and the source could not be verified "
+                    "unchanged; manual recovery is required",
+                    apply_patch.stderr,
                 )
             restore_pending_before_source_mutation()
-            if timed_out:
-                raise ArtifactError("git apply timed out; source verified unchanged")
-            raise command_error(ArtifactError, head, apply_patch.stderr)
+            raise command_error(ArtifactError, "git apply failed", apply_patch.stderr)
 
         receipt_dir = artifact.path / "applications"
         receipt: Path | None = None

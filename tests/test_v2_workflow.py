@@ -851,34 +851,24 @@ def _timeout_cp(argv) -> subprocess.CompletedProcess:
     )
 
 
-@pytest.mark.parametrize("wrote", [False, True])
-def test_a_failed_git_apply_restores_pending_when_the_source_is_as_it_was(
-    monkeypatch, tmp_path: Path, wrote
+def test_a_failed_git_apply_that_wrote_nothing_restores_pending(
+    monkeypatch, tmp_path: Path
 ):
-    """git failed before it wrote anything, or after writing all of it, which
-    the rollback then undoes."""
     repo = _repo(tmp_path / "repo")
     store, _ = _pending_artifact(tmp_path, repo)
     before = repository_fingerprint(repo)
     real_run = artifacts_module._run_git
-    reversed_ = []
 
     def fail_apply(argv, **kwargs):
         if argv[:2] == ["git", "apply"] and "--check" not in argv:
-            if "--reverse" in argv:
-                reversed_.append(argv)
-            else:
-                if wrote:
-                    real_run(argv, **kwargs)
-                    assert (repo / "winner.txt").exists()
-                return subprocess.CompletedProcess(argv, 1, "", "disk full")
+            assert "--reverse" not in argv
+            return subprocess.CompletedProcess(argv, 1, "", "disk full")
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(artifacts_module, "_run_git", fail_apply)
     with pytest.raises(ArtifactError, match="^git apply failed: disk full$") as exc:
         store.apply("run-1", repo, before)
     assert not isinstance(exc.value, ArtifactRecoveryRequired)
-    assert len(reversed_) == wrote
     assert repository_fingerprint(repo) == before
     assert store.load("run-1").manifest["state"] == "pending"
 
