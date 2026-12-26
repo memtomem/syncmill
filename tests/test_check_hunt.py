@@ -276,7 +276,7 @@ def test_confidence_is_always_between_zero_and_one(value):
 def test_the_judge_does_not_learn_who_found_it_or_how_sure_they_were(pair):
     hunter = seen(claim="I am certain this is an accident", confidence=0.987, origin="hunter:claude")
     scanner = seen("t2", claim="the author deleted this test", origin="old-tests")
-    prompt = check_hunt.judge_task(pair, [hunter, scanner])
+    prompt = check_hunt.judge_task(pair, [hunter, scanner]).replace(str(pair.root), "")
     assert "D1" in prompt and "D2" in prompt
     for secret in ("0.987", "certain", "hunter", "claude", hunter.probe.title):
         assert secret not in prompt

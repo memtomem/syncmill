@@ -290,3 +290,21 @@ def test_runner_file_is_executable_and_names_its_directory(pair):
 def test_load_pair_needs_a_prepared_directory(tmp_path):
     with pytest.raises(CheckError, match="no prepared check"):
         load_pair(tmp_path)
+
+
+def test_the_run_helper_shows_control_characters_instead_of_sending_them(monkeypatch, tmp_path, capsys):
+    from syncmill import check_env
+
+    script = tmp_path / "x.py"
+    script.write_text("pass")
+    pair = type("P", (), {"root": tmp_path, "side": lambda self, name: type("S", (), {"version": "1"})()})()
+    monkeypatch.setattr(check_env, "load_pair", lambda root: pair)
+    monkeypatch.setattr(check_replay, "find_sandbox", lambda: None)
+    monkeypatch.setattr(check_replay, "_place", lambda pair, code: script)
+    monkeypatch.setattr(
+        check_replay, "_execute",
+        lambda *a: check_replay.SandboxResult(0, "ok\x1b[2J\n", "e\x1b]0;x\x07", 0.1),
+    )
+    check_replay.run_command(str(tmp_path), ["old", str(script)])
+    out, err = capsys.readouterr()
+    assert "\x1b" not in out + err and "ok" in out

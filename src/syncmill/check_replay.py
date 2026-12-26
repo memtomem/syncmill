@@ -20,7 +20,6 @@ import hashlib
 import os
 import re
 import signal
-import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -28,6 +27,7 @@ from pathlib import Path
 
 from .check_model import CheckError, Observation, Outcome, Pair, Probe, SideName
 from .check_sandbox import Sandbox, SandboxResult, find_sandbox, worker_pool
+from .terminal import echo
 
 # Fixed, so that a check gives the same answer tomorrow. Not 0, which switches
 # hash randomisation off.
@@ -250,7 +250,7 @@ def run_command(root: str, args: Sequence[str]) -> int:
     from .check_env import load_pair
 
     if len(args) not in (2, 3) or args[0] not in ("old", "new", "both"):
-        print(_USAGE, file=sys.stderr)
+        echo(_USAGE, err=True)
         return 2
     try:
         timeout = min(max(int(args[2]), 1), 600) if len(args) == 3 else 30
@@ -262,18 +262,17 @@ def run_command(root: str, args: Sequence[str]) -> int:
         side: SideName = "old" if args[0] == "old" else "new"
         done = _execute(pair, side, _place(pair, code), sandbox, 1, timeout)
     except ValueError:
-        print(_USAGE, file=sys.stderr)
+        echo(_USAGE, err=True)
         return 2
     except CheckError as exc:
-        print(f"run: {exc}", file=sys.stderr)
+        echo(f"run: {exc}", err=True)
         return 2
-    sys.stdout.write(done.stdout)
-    sys.stdout.flush()
-    sys.stderr.write(done.stderr)
+    echo(done.stdout, nl=False)
+    echo(done.stderr, nl=False, err=True)
     how = outcome_of(done).error if done.timed_out or done.stopped else ""
-    print(
+    echo(
         f"[{side} {pair.side(side).version}: exit {done.exit_code}, "
-        f"{done.seconds:.1f} s{', ' + how if how else ''}]", file=sys.stderr,
+        f"{done.seconds:.1f} s{', ' + how if how else ''}]", err=True,
     )
     return done.exit_code
 
@@ -294,14 +293,14 @@ def _run_both(pair: Pair, code: str, sandbox: Sandbox, timeout: int) -> int:
     probe = Probe("run", "", code, "by hand")
     seen = replay(pair, [probe], sandbox, timeout=timeout)[0]
     for side, outcome in (("old", seen.old), ("new", seen.new)):
-        print(f"--- {side} {pair.side(side).version}: exit {outcome.exit_code}")
-        print("\n".join(filter(None, [outcome.stdout.rstrip(), outcome.error])))
+        echo(f"--- {side} {pair.side(side).version}: exit {outcome.exit_code}")
+        echo("\n".join(filter(None, [outcome.stdout.rstrip(), outcome.error])))
     if not seen.stable:
-        print("=== unstable: runs on one side disagree, so this shows nothing")
+        echo("=== unstable: runs on one side disagree, so this shows nothing")
     elif not seen.differs:
-        print("=== same on both sides (version numbers and addresses aside)")
+        echo("=== same on both sides (version numbers and addresses aside)")
     elif seen.regression:
-        print(f"=== differs, in all {seen.runs} runs: works on old, not the same on new")
+        echo(f"=== differs, in all {seen.runs} runs: works on old, not the same on new")
     else:
-        print("=== differs, but it already fails on old")
+        echo("=== differs, but it already fails on old")
     return 0

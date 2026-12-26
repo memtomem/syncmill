@@ -14,7 +14,7 @@ All notable changes to SyncMill are documented here.
   scripts; every script runs on both versions in a sandbox without network,
   and only a difference that reproduces is reported, with the script and both
   outputs. A separate judgement separates accidents from announced changes.
-  Exit codes: 0 no accidental break found, 1 breaks, 2 not finished. Python
+  Exit codes: 0 none that ordinary use would hit, 1 breaks, 2 not finished. Python
   code only; it needs `uv`, and bubblewrap on Linux.
 - `run`, `continue` and `start`'s single-agent run now say what is happening
   (#171). With the `route` and `pipeline` strategies a line on stderr names
