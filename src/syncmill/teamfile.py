@@ -597,7 +597,10 @@ def validation_lines(error: ValidationError) -> list[str]:
     plural = "" if count == 1 else "s"
     lines = [f"{count} validation error{plural} for {printable_name(error.title)}"]
     for item in error.errors(include_url=False):
-        location = ".".join(str(part) for part in item["loc"])
+        # As pydantic does: backticks keep a dot in a key apart from the joins.
+        location = ".".join(
+            f"`{part}`" if "." in str(part) else str(part) for part in item["loc"]
+        )
         if location:
             lines.append(printable_name(location))
         lines.append("  " + printable_name(f"{item['msg']} [type={item['type']}]"))
