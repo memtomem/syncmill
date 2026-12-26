@@ -174,6 +174,12 @@ All notable changes to SyncMill are documented here.
   when they reload the configuration (#352). The value could be a password or a
   token. The notification now names the setting and the reason, as the command
   line does. A few settings still quote the value in the reason itself.
+- A nested Git repository an agent creates is no longer lost (#336). A patch
+  holds only its commit id, so the run ended `Completed` and `syncmill apply`
+  left an empty directory. `run` and the final node of `workflow run` now fail,
+  keep the workspace and name its path. An isolated session's checkpoint,
+  `room round --lineage branch-from`, `continue` and every apply refuse such a
+  result, and leave your checkout and the nested files as they were.
 - `syncmill apply` no longer treats the source as untouched when `git apply`
   fails partway, for example on a Git LFS file whose content is missing or on a
   full disk (#335). It now checks the source: if it changed, the run needs

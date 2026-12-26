@@ -203,6 +203,7 @@ from syncmill.terminal import (
 from syncmill.worktree import (
     _RECOVERY_MARKER,
     COPY_NOW,
+    NESTED_REPOSITORY,
     WorkspaceError,
     _run_git,
     capture_repository_snapshot,
@@ -210,6 +211,7 @@ from syncmill.worktree import (
     discard_retained_workspace,
     fingerprint_matches,
     list_retained_workspaces,
+    patch_adds_gitlink,
     recovery_recorded,
     sweep_orphaned_workspaces,
 )
@@ -2725,6 +2727,9 @@ def continue_run(run_id: str, prompt: str, repo: Path, fork: bool) -> None:
                     "working tree changed since the pending run; apply or discard it first"
                 )
             seed_patch = store.patch(run_id)
+            if patch_adds_gitlink(seed_patch):
+                # It would start from an empty directory and replace this run.
+                raise ArtifactError(f"cannot continue run {run_id}: {NESTED_REPOSITORY}")
     except (ArtifactError, WorkspaceError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
