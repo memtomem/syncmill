@@ -527,10 +527,19 @@ def _judge(
         )
         return [unjudged] * len(seen)
 
+    # Several hunters often find the same thing: one of each kind goes first.
     order = sorted(range(len(seen)), key=lambda i: -seen[i].probe.confidence)
+    copies: Counter[tuple] = Counter()
+    repeat = {}
+    for i in order:
+        repeat[i] = copies[_signature(seen[i])]
+        copies[_signature(seen[i])] += 1
+    order.sort(key=repeat.__getitem__)
     chosen = sorted(order[: options.config.max_judged])
     if len(chosen) < len(seen):
-        work.problems.append(
+        # What is left out is the least likely, or more of the same: a gap to
+        # name, not a reason to call the check unfinished.
+        work.notes.append(
             f"Not judged, over the limit of {options.config.max_judged} ([check] max_judged): "
             + _count(len(seen) - len(chosen), "reproduced difference")
         )

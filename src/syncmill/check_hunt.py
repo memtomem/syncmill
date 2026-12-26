@@ -240,7 +240,9 @@ such as "a web app reading its settings file". Leave it empty when you can only 
 of a test written to show the difference.
 - `rare`: list each uncommon thing the script needs before it shows the difference: an \
 unusual option, value, subclass, patch, internal name, damaged input, or two features \
-combined. Plain use of a public function with ordinary values needs none.
+combined. Plain use of a public function with ordinary values needs none, and neither do \
+things every deployment meets: an empty or missing file, a trailing newline, a dropped \
+connection, a cancelled task.
 - `severity`: 3 = common use of a main feature, many projects break on upgrade. \
 2 = ordinary use of a less central feature, nothing in `rare`, or silently wrong or lost \
 data after one rare thing. 1 = legitimate use that needs one rare thing. 0 = needs two or \
