@@ -791,20 +791,24 @@ class ToolgraphConfig(BaseModel):
         # an option and redirect toolgraph's own output/profile flags (argv
         # position confusion — no shell involved). Strict-only rules
         # (non-empty, unique, agent_map present) stay in the model validator.
+        # The key pattern is the one in contracts/preflight-request.schema.json.
+        # toolgraph refuses a whole control plan for one key outside it, and
+        # that refusal reads as TOOLGRAPH_UNAVAILABLE here: with
+        # unavailable_policy = "warn" the run would start unchecked.
         bad = [
-            tool
-            for tool in value
-            if not tool
-            or tool.startswith("-")
+            str(index)
+            for index, tool in enumerate(value)
+            if tool.startswith("-")
             or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tool)
-            or tool.count("::") != 1
-            or any(not part for part in tool.split("::"))
+            or not re.fullmatch(r"[^:]+::[^:]+", tool)
         ]
         if bad:
+            # Positions, not values: a refused entry can hold a URL with a
+            # password in it.
             raise ValueError(
                 "toolgraph candidate_tools must use qualified 'server::tool' keys "
-                "(no leading '-', no whitespace/control chars): "
-                + ", ".join(repr(tool) for tool in bad)
+                "with no other colon (no leading '-', no whitespace/control chars); "
+                f"invalid at index {', '.join(bad)} (counting from 0)"
             )
         return value
 
