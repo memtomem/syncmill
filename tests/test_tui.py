@@ -3354,7 +3354,7 @@ def test_room_round_funnel_threads_prompt_lineage_and_base(
                  "base_candidate": None},
                 "room-a", _ROUND_STORE,
             )
-            await _drain(pilot)
+            await _settle(app, pilot)
             assert rooms.preflights == [
                 ("room-a", "edited round prompt", "fresh", None)
             ]
@@ -3368,7 +3368,7 @@ def test_room_round_funnel_threads_prompt_lineage_and_base(
                 {"prompt": "   ", "lineage": "continue-own", "base_candidate": None},
                 "room-a", _ROUND_STORE,
             )
-            await _drain(pilot)
+            await _settle(app, pilot)
             assert launched["prompt"] is None
             assert launched["lessons"] == ()
             # A bool (the legacy confirm shape) or None is ignored outright.
@@ -3521,7 +3521,7 @@ def test_room_round_funnel_preserves_prompt_verbatim(tmp_path, git_repo, monkeyp
                 "prompt": "  keep\n  my indentation  \n",
                 "lineage": "continue-own", "base_candidate": None,
             }, "room-a", _ROUND_STORE)
-            await _drain(pilot)
+            await _settle(app, pilot)
             assert launched["prompt"] == "  keep\n  my indentation  \n"
 
     drive(scenario())
@@ -3965,7 +3965,6 @@ def test_artifact_listing_never_runs_two_scans_at_once(tmp_path, git_repo, monke
             assert state["calls"] == 1  # nothing started beside it
             gate.set()
             await _settle(app, pilot)
-            await _settle(app, pilot)
             assert state["max"] == 1
             assert state["calls"] == 2  # one coalesced rerun, not nine
             assert app._artifact_listing_inflight is False
@@ -4180,7 +4179,6 @@ def test_evidence_build_is_single_flight_and_never_flashes_an_intermediate(
             await pilot.press("r")
             await _drain(pilot)
             gate.set()
-            await _settle(app, pilot)
             await _settle(app, pilot)
             assert running["max"] == 1
             assert running["builds"] == 2  # two requests mid-build -> one rerun
@@ -4715,7 +4713,6 @@ def test_a_queued_request_for_a_room_since_left_is_dropped(
             await pilot.press("m")
             await _drain(pilot)
             gate.set()
-            await _settle(app, pilot)
             await _settle(app, pilot)
             assert calls == ["room-b", "room-a", "room-b"]  # no second A build
             assert app._evidence["room_id"] == "room-b"
