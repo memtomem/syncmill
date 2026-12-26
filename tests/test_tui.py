@@ -3055,6 +3055,16 @@ def test_candidate_detail_recovers_after_store_rebind(
     drive(scenario())
 
 
+async def _drain(pilot) -> None:
+    """Let queued messages reach their handlers, also on a loaded machine.
+
+    ``pilot.pause()`` returns once the CPU looks idle, which a process short of
+    CPU time does too (#357). ``pause(0)`` delivers at least the messages queued
+    when it starts, so repeating it follows a chain of them."""
+    for _ in range(10):
+        await pilot.pause(0)
+
+
 def test_job_rebuild_highlight_event_does_not_reread_the_store(tmp_path):
     # codex R4 Major: the rebuild's queued OptionHighlighted arrives after
     # _refreshing_jobs resets; the handler must not re-read list_jobs for the
@@ -3079,20 +3089,20 @@ def test_job_rebuild_highlight_event_does_not_reread_the_store(tmp_path):
             refresh_seconds=3600,
         )
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await _drain(pilot)
             jobs = _CountingJobs()
             app._jobs = jobs
             app._refresh_jobs()
-            await pilot.pause()
+            await _drain(pilot)
             baseline = jobs.list_calls
             # Changed content forces a rebuild; exactly ONE list_jobs read.
             jobs.rows[0]["status"] = "running"
             app._poll()
-            await pilot.pause()
+            await _drain(pilot)
             assert jobs.list_calls == baseline + 1
             # A genuine user movement still reads the store to show the row.
             app.query_one("#job-list", OptionList).highlighted = 3
-            await pilot.pause()
+            await _drain(pilot)
             assert jobs.list_calls == baseline + 2
 
     drive(scenario())
