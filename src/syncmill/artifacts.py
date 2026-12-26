@@ -1617,9 +1617,10 @@ class ArtifactStore:
                             cwd=str(repo_root), env=git_env, capture_output=True,
                             text=True, timeout=_APPLY_GIT_TIMEOUT_SECONDS,
                         )
+                        # The verdict, not the rollback's exit code.
+                        unchanged = source_unchanged()
                 except OSError:
-                    pass  # the fingerprint below is the verdict, not the rollback
-                unchanged = source_unchanged()
+                    pass  # not rolled back
             if not unchanged:
                 raise command_error(
                     lambda message: ArtifactRecoveryRequired(

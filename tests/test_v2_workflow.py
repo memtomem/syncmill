@@ -14,13 +14,15 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
 import syncmill.artifacts as artifacts_module
 from syncmill.agents import KimiCodeAgent, provider_session_scope
 from syncmill.artifacts import ArtifactError, ArtifactRecoveryRequired, ArtifactStore
-from syncmill.cli import cli
+from syncmill.cli import _run_apply, cli
+from syncmill.config import SyncmillConfig
 from syncmill.models import Task, TaskResult, TaskStatus
 from syncmill.worktree import (
     WorkspaceError,
@@ -849,9 +851,39 @@ def _timeout_cp(argv) -> subprocess.CompletedProcess:
     )
 
 
-def test_a_git_apply_that_fails_halfway_is_not_reported_as_untouched(
-    monkeypatch, tmp_path: Path
+@pytest.mark.parametrize("wrote", [False, True])
+def test_a_failed_git_apply_restores_pending_when_the_source_is_as_it_was(
+    monkeypatch, tmp_path: Path, wrote
 ):
+    """git failed before it wrote anything, or after writing all of it, which
+    the rollback then undoes."""
+    repo = _repo(tmp_path / "repo")
+    store, _ = _pending_artifact(tmp_path, repo)
+    before = repository_fingerprint(repo)
+    real_run = artifacts_module._run_git
+    reversed_ = []
+
+    def fail_apply(argv, **kwargs):
+        if argv[:2] == ["git", "apply"] and "--check" not in argv:
+            if "--reverse" in argv:
+                reversed_.append(argv)
+            else:
+                if wrote:
+                    real_run(argv, **kwargs)
+                    assert (repo / "winner.txt").exists()
+                return subprocess.CompletedProcess(argv, 1, "", "disk full")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(artifacts_module, "_run_git", fail_apply)
+    with pytest.raises(ArtifactError, match="^git apply failed: disk full$") as exc:
+        store.apply("run-1", repo, before)
+    assert not isinstance(exc.value, ArtifactRecoveryRequired)
+    assert len(reversed_) == wrote
+    assert repository_fingerprint(repo) == before
+    assert store.load("run-1").manifest["state"] == "pending"
+
+
+def test_a_git_apply_that_fails_halfway_is_not_reported_as_untouched(tmp_path: Path):
     """A filter that cannot restore a file (Git LFS without the object) makes
     git fail after it emptied the file, although ``--check`` passed."""
     repo = _repo(tmp_path / "repo")
@@ -871,13 +903,19 @@ def test_a_git_apply_that_fails_halfway_is_not_reported_as_untouched(
         ),
     )
 
-    with pytest.raises(ArtifactRecoveryRequired, match="git apply failed and") as exc:
-        store.apply("run-1", repo, repository_fingerprint(repo))
+    config = SyncmillConfig(repo_root=str(repo))
+    with pytest.raises(click.ClickException) as shown:
+        _run_apply(store, repo, config, "run-1", verify=False)
 
     assert (repo / "a.bin").read_text() == ""  # what git left behind
-    assert exc.value.source_changed is True
-    assert "no object" in str(exc.value)
+    assert isinstance(shown.value.__cause__, ArtifactRecoveryRequired)
+    assert shown.value.__cause__.source_changed is True
     assert store.load("run-1").manifest["state"] == "applying"
+    head, *output, hint = shown.value.message.split("\n")
+    assert head.startswith("git apply failed and the source could not be verified")
+    assert "  | no object" in output
+    assert all(line.startswith("  | ") for line in output)
+    assert hint == "To reconcile this apply, run: syncmill recover run-1"
 
 
 def test_git_apply_timeout_with_unchanged_source_restores_pending(
