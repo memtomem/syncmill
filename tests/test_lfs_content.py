@@ -63,8 +63,7 @@ def _git(cwd, *args, **kwargs) -> bytes:
     ).stdout
 
 
-def _lfs(repo_root: Path) -> Path:
-    """Put one committed LFS file into ``repo_root``."""
+def _lfs_filter(repo_root: Path) -> None:
     for key, value in (
         ("clean", "git-lfs clean -- %f"),
         ("smudge", "git-lfs smudge -- %f"),
@@ -72,6 +71,11 @@ def _lfs(repo_root: Path) -> Path:
         ("required", "true"),
     ):
         _git(repo_root, "config", "--global", f"filter.lfs.{key}", value)
+
+
+def _lfs(repo_root: Path) -> Path:
+    """Put one committed LFS file into ``repo_root``."""
+    _lfs_filter(repo_root)
     (repo_root / ".gitattributes").write_text(RULE)
     (repo_root / "old.bin").write_bytes(OLD)
     _git(repo_root, "add", "-A")
@@ -122,10 +126,10 @@ class RuleAdder(Editor):
 
 
 @pytest.fixture
-def captured(lfs_repo, tmp_path):
-    """A worktree of the LFS repository, and its capture after an edit."""
+def captured(git_repo, tmp_path):
+    """The capture of an edited worktree of the repository."""
 
-    def go(edit=_edit, source=lfs_repo, keep=True):
+    def go(edit=_edit, source=git_repo, keep=True):
         snapshot = capture_repository_snapshot(source, "run-1", tmp_path / "ws")
         worktree = WorktreePool(source, "task0001", snapshot=snapshot).acquire("codex")
         edit(worktree.path)
@@ -166,7 +170,7 @@ def test_a_rule_added_in_the_same_change_keeps_the_workspace(run, lfs_repo, stra
     result = run([RuleAdder("codex")], strategy)
 
     assert result.status is TaskStatus.FAILED
-    assert "'n.dat' came under Git LFS in this same change" in result.error
+    assert "'n.dat' came under Git LFS in this change" in result.error
     (workspace,) = run.workspaces
     assert str(workspace) in result.error
     (kept,) = workspace.glob("worktrees/*/n.dat")
@@ -273,7 +277,7 @@ def test_moving_a_pointer_without_git_lfs_is_an_ordinary_change(captured, lfs_re
     assert b"rename to moved.bin" in captured(move)
 
 
-def test_an_ignored_rule_is_refused_too(captured):
+def test_an_ignored_rule_is_refused_too(captured, lfs_repo):
     """`git add` follows an ignored .gitattributes, which never reaches the patch."""
 
     def edit(workdir):
@@ -286,7 +290,75 @@ def test_an_ignored_rule_is_refused_too(captured):
         captured(edit)
 
 
-def test_an_unreadable_filter_setting_fails_the_capture(captured, monkeypatch):
+def test_a_rule_the_source_turned_off_is_refused(captured, lfs_repo):
+    """``.git/info/attributes`` is the source's own and not in the clone."""
+    info = lfs_repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("new.bin -filter\n")
+    with pytest.raises(LfsRuleAddedError, match="'new.bin' came under Git LFS"):
+        captured(lambda workdir: (workdir / "new.bin").write_bytes(NEW))
+
+
+def test_a_rule_only_the_source_has_is_refused(captured, lfs_repo):
+    """`continue`, `branch-from` and `--verify` apply the patch in clones without it."""
+    info = lfs_repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("*.dat filter=lfs -text\n")
+    with pytest.raises(LfsRuleAddedError, match="'n.dat' came under Git LFS"):
+        captured(_add_rule)
+
+
+def test_an_object_that_vanished_fails_the_capture(captured, lfs_repo, monkeypatch):
+    real, answers = W._lfs_store, []
+
+    def gone(cwd, env):
+        store = real(cwd, env)
+        if not answers:  # the first one asked is the clone's
+            shutil.rmtree(store)
+        answers.append(store)
+        return store
+
+    monkeypatch.setattr(W, "_lfs_store", gone)
+    with pytest.raises(PatchCaptureError, match="Git LFS object of .* is missing"):
+        captured()
+    assert _stored(lfs_repo) == {OLD}
+
+
+def test_a_link_in_place_of_an_object_does_not_hide_the_store(git_repo, tmp_path):
+    target = git_repo / "store" / "object"
+    target.parent.mkdir()
+    target.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(PatchCaptureError, match="lfs.storage is inside the checkout"):
+        W._refuse_visible_store(target, git_repo, W.isolated_git_env())
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_a_store_inside_the_checkout_must_be_ignored(captured, git_repo, ignored):
+    _lfs_filter(git_repo)
+    _git(git_repo, "config", "lfs.storage", str(git_repo / "store"))
+    (git_repo / ".gitattributes").write_text(RULE)
+    (git_repo / ".gitignore").write_text("store/\n" if ignored else "x\n")
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-qm", "rule")
+    before = repository_fingerprint(git_repo)
+
+    def add(workdir):
+        (workdir / "new.bin").write_bytes(NEW)
+
+    def files():
+        return [p.read_bytes() for p in (git_repo / "store").rglob("*") if p.is_file()]
+
+    if ignored:
+        captured(add, source=git_repo)
+        assert files() == [NEW]
+    else:
+        with pytest.raises(PatchCaptureError, match="lfs.storage is inside the checkout"):
+            captured(add, source=git_repo)
+        assert files() == []
+    assert repository_fingerprint(git_repo) == before
+
+
+def test_an_unreadable_filter_setting_fails_the_capture(captured, lfs_repo, monkeypatch):
     real = W._run_git
 
     def timed_out(cmd, **kwargs):
@@ -315,7 +387,7 @@ def test_a_damaged_object_is_replaced(captured, lfs_repo, content):
     assert broken.read_bytes() == NEW
 
 
-def test_an_unusable_store_answer_fails_the_capture(captured, monkeypatch):
+def test_an_unusable_store_answer_fails_the_capture(captured, lfs_repo, monkeypatch):
     real = W._run_git
 
     def empty(cmd, **kwargs):

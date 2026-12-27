@@ -755,8 +755,8 @@ Git LFS 파일은 패치에 포인터만 들어가요. 그래서 SyncMill은 패
 
 - `git lfs prune`은 적용한 뒤에 실행하세요. 새 내용을 가리키는 커밋이 아직 없어서 prune이 지워요.
 - 새 LFS 규칙은 `.gitattributes`에 먼저 커밋한 다음, 그 규칙에 해당하는 파일을 에이전트에게
-  맡기세요. 한 변경에 둘 다 들어 있으면 `came under Git LFS in this same change` 오류로 실패하고,
-  파일은 오류에 나온 작업 공간에 남아요.
+  맡기세요. 한 변경에 둘 다 들어 있으면 `came under Git LFS in this change but not in your
+  repository` 오류로 실패하고, 파일은 오류에 나온 작업 공간에 남아요.
 
 `apply --detach`, `room round --detach` 같은 분리 백그라운드 worker는 POSIX의
 프로세스·파일 잠금 기능이 필요합니다. 비 POSIX 환경에서는 foreground 실행을 사용하세요.

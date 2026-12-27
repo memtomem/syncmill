@@ -398,6 +398,43 @@ def _copy_lfs_object(source: Path, target: Path, oid: str, size: int) -> None:
         raise
 
 
+def _under_lfs(
+    paths: Iterable[bytes], cwd: Path, env: dict[str, str], *source: str
+) -> set[bytes]:
+    """The ``paths`` Git runs through the ``lfs`` filter in the checkout ``cwd``."""
+    proc = _run_git(
+        ["git", "check-attr", *source, "-z", "--stdin", "filter"], cwd=str(cwd), env=env,
+        input=b"".join(raw + b"\0" for raw in paths), capture_output=True, timeout=120.0,
+    )
+    if proc.returncode != 0:
+        raise command_error(
+            PatchCaptureError,
+            "could not read the Git attributes",
+            proc.stderr.decode(errors="replace"),
+        )
+    fields = proc.stdout.split(b"\0")
+    return {raw for raw, value in zip(fields[::3], fields[2::3]) if value == b"lfs"}
+
+
+def _refuse_visible_store(target: Path, source_root: Path, env: dict[str, str]) -> None:
+    """Refuse an ``lfs.storage`` Git would list as untracked files: writing there
+    changes the source's fingerprint, and ``apply`` would refuse the run."""
+    root = Path(os.path.realpath(source_root))
+    # Not through the object itself: a link there is replaced, not followed.
+    resolved = Path(os.path.realpath(target.parent)) / target.name
+    if not resolved.is_relative_to(root) or resolved.relative_to(root).parts[0] == ".git":
+        return
+    ignored = _run_git(
+        ["git", "check-ignore", "-q", "--", str(resolved)],
+        cwd=str(root), env=env, capture_output=True, timeout=120.0,
+    )
+    if ignored.returncode != 0:
+        raise PatchCaptureError(
+            f"your lfs.storage is inside the checkout and not ignored ({resolved}); "
+            "add it to .gitignore, then run again"
+        )
+
+
 def _keep_lfs_objects(
     workdir: Path, base: str, env: dict[str, str], run: Callable[..., bytes],
     source_root: Path,
@@ -439,16 +476,9 @@ def _keep_lfs_objects(
             pointers[raw] = (match[1].decode(), int(match[2]))
         position = end + 1
 
-    def under_lfs(paths: Iterable[bytes], *source: str) -> set[bytes]:
-        fields = run(
-            "git", "check-attr", *source, "-z", "--stdin", "filter",
-            stdin=b"".join(raw + b"\0" for raw in paths),
-        ).split(b"\0")
-        return {raw for raw, value in zip(fields[::3], fields[2::3]) if value == b"lfs"}
-
     # Pointer text in an ordinary file is only text. Read from the worktree, as
     # `git add` did: an ignored .gitattributes converts files too.
-    paths = under_lfs(pointers) if pointers else set()
+    paths = _under_lfs(pointers, workdir, env) if pointers else set()
     if not paths:
         return
     here = _lfs_store(workdir, env)
@@ -456,26 +486,43 @@ def _keep_lfs_objects(
     def stored(store: Path, oid: str) -> Path:
         return store / oid[:2] / oid[2:4] / oid
 
-    # Without an object there is no content to lose: the file was a pointer already,
-    # as in a checkout made without downloading.
-    paths = {raw for raw in paths if stored(here, pointers[raw][0]).is_file()}
+    for raw in sorted(paths):
+        oid = pointers[raw][0]
+        if stored(here, oid).is_file():
+            continue
+        # Nothing to lose if the file was a pointer already, as in a checkout made
+        # without downloading. Otherwise the file holds the only copy.
+        with (workdir / os.fsdecode(raw)).open("rb") as stream:
+            own = _LFS_POINTER.fullmatch(stream.read(_LFS_POINTER_MAX_BYTES + 1))
+        if own is None or own[1].decode() != oid:
+            raise PatchCaptureError(
+                f"the Git LFS object of {os.fsdecode(raw)!r} is missing"
+            )
+        paths.remove(raw)
     if not paths:
         return
-    # The base's rules decide what `git apply` restores: it does not use a
-    # .gitattributes from the patch it applies, and would leave the pointer text.
+    source_env = isolated_git_env()
+    # `git apply` does not use a .gitattributes from the patch it applies, and would
+    # leave the pointer text. The patch is applied to the source, and to clones of it
+    # (`continue`, `branch-from`, `--verify`), which lack its .git/info/attributes.
     run("git", "read-tree", base)
-    added = sorted(os.fsdecode(raw) for raw in paths - under_lfs(paths, "--cached"))
-    if added:
-        more = f" and {len(added) - 1} more" if len(added) > 1 else ""
+    ruled = _under_lfs(paths, source_root, source_env) & _under_lfs(
+        paths, workdir, env, "--cached"
+    )
+    other = sorted(os.fsdecode(raw) for raw in paths - ruled)
+    if other:
+        more = f" and {len(other) - 1} more" if len(other) > 1 else ""
         raise LfsRuleAddedError(
-            f"{added[0]!r}{more} came under Git LFS in this same change, and applying "
-            "the patch would leave a pointer instead of the file; commit the "
-            ".gitattributes rule first, then run again"
+            f"{other[0]!r}{more} came under Git LFS in this change but not in your "
+            "repository, and applying the patch would leave a pointer instead of the "
+            "file; commit the .gitattributes rule first, and check that "
+            ".git/info/attributes does not change it, then run again"
         )
-    there = _lfs_store(source_root, isolated_git_env())
+    there = _lfs_store(source_root, source_env)
     for oid, size in sorted({pointers[raw] for raw in paths}):
         target = stored(there, oid)
         if not _lfs_object_intact(target, oid, size):
+            _refuse_visible_store(target, source_root, source_env)
             _copy_lfs_object(stored(here, oid), target, oid, size)
 
 

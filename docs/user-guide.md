@@ -409,8 +409,8 @@ before you apply anything. Your files, branches and index do not change. Two thi
 - Apply before you run `git lfs prune`. No commit refers to the new content yet, so prune
   deletes it.
 - Commit a new LFS rule in `.gitattributes` before you ask an agent for files it covers. If
-  one change adds both, it fails with `came under Git LFS in this same change` and the files
-  stay in the workspace the error names.
+  one change adds both, it fails with `came under Git LFS in this change but not in your
+  repository`, and the files stay in the workspace the error names.
 
 If `syncmill apply` (or a detached `apply --detach` worker) is killed mid-apply,
 the run is left `applying`. `syncmill recover` reconciles it from the receipt,
