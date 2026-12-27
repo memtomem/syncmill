@@ -355,10 +355,24 @@ def _lfs_store(cwd: Path, env: dict[str, str]) -> Path:
 def _lfs_filter_configured(workdir: Path, env: dict[str, str]) -> bool:
     """Whether Git could have turned a file into a pointer. Without git-lfs set up,
     a pointer in a change is only a file the agent moved or copied."""
-    return _run_git(
+    proc = _run_git(
         ["git", "config", "--get-regexp", r"^filter\.lfs\.(clean|process)$"],
         cwd=str(workdir), env=env, capture_output=True, timeout=120.0,
-    ).returncode == 0
+    )
+    if proc.returncode not in (0, 1):  # 1: no such setting
+        raise command_error(
+            PatchCaptureError,
+            "could not read the Git LFS filter setting",
+            proc.stderr.decode(errors="replace"),
+        )
+    return proc.returncode == 0
+
+
+def _lfs_object_intact(path: Path, oid: str, size: int) -> bool:
+    if not path.is_file() or path.stat().st_size != size:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == oid
 
 
 def _copy_lfs_object(source: Path, target: Path, oid: str, size: int) -> None:
@@ -393,10 +407,9 @@ def _keep_lfs_objects(
     A patch holds only a pointer for such a file, and git-lfs stored the bytes in
     the control clone, which is removed with the workspace (#335).
     """
-    entries = run(
-        "git", "diff", "--cached", "--raw", "--no-renames", "--no-abbrev",
-        "--ignore-submodules=none", "--diff-filter=d", "-z", base,
-    ).split(b"\0")
+    entries = run(*git_diff_argv(
+        "--cached", "--raw", "--no-renames", "--no-abbrev", "--diff-filter=d", "-z", base,
+    )).split(b"\0")
     blobs = [
         (raw, meta.split()[3])
         for meta, raw in zip(entries[::2], entries[1::2])
@@ -426,15 +439,15 @@ def _keep_lfs_objects(
             pointers[raw] = (match[1].decode(), int(match[2]))
         position = end + 1
 
-    def under_lfs(paths: Iterable[bytes]) -> set[bytes]:
-        """The paths the private index's own .gitattributes put under LFS."""
+    def under_lfs(paths: Iterable[bytes], *source: str) -> set[bytes]:
         fields = run(
-            "git", "check-attr", "--cached", "-z", "--stdin", "filter",
+            "git", "check-attr", *source, "-z", "--stdin", "filter",
             stdin=b"".join(raw + b"\0" for raw in paths),
         ).split(b"\0")
         return {raw for raw, value in zip(fields[::3], fields[2::3]) if value == b"lfs"}
 
-    # Pointer text in an ordinary file is only text.
+    # Pointer text in an ordinary file is only text. Read from the worktree, as
+    # `git add` did: an ignored .gitattributes converts files too.
     paths = under_lfs(pointers) if pointers else set()
     if not paths:
         return
@@ -451,7 +464,7 @@ def _keep_lfs_objects(
     # The base's rules decide what `git apply` restores: it does not use a
     # .gitattributes from the patch it applies, and would leave the pointer text.
     run("git", "read-tree", base)
-    added = sorted(os.fsdecode(raw) for raw in paths - under_lfs(paths))
+    added = sorted(os.fsdecode(raw) for raw in paths - under_lfs(paths, "--cached"))
     if added:
         more = f" and {len(added) - 1} more" if len(added) > 1 else ""
         raise LfsRuleAddedError(
@@ -462,8 +475,7 @@ def _keep_lfs_objects(
     there = _lfs_store(source_root, isolated_git_env())
     for oid, size in sorted({pointers[raw] for raw in paths}):
         target = stored(there, oid)
-        # git-lfs also takes an object of the wrong size for a missing one.
-        if not (target.is_file() and target.stat().st_size == size):
+        if not _lfs_object_intact(target, oid, size):
             _copy_lfs_object(stored(here, oid), target, oid, size)
 
 

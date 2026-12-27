@@ -30,6 +30,7 @@ from syncmill.rooms import RoomCoordinator
 from syncmill.strategies import CompeteStrategy, PipelineStrategy
 from syncmill.workflow import WorkflowCoordinator, WorkflowError
 from syncmill.worktree import (
+    LfsRuleAddedError,
     PatchCaptureError,
     WorktreePool,
     capture_changes,
@@ -45,6 +46,15 @@ pytestmark = pytest.mark.skipif(
 
 OLD, NEW, ADDED = b"\0old" * 300, b"\0new" * 300, b"\0add" * 300
 RULE = "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+
+
+@pytest.fixture(autouse=True)
+def only_the_isolated_git_config(monkeypatch):
+    """These tests write global Git settings, and two names beat ``HOME``. A CI image
+    may also set up git-lfs for the whole system."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
 def _git(cwd, *args, **kwargs) -> bytes:
@@ -263,11 +273,44 @@ def test_moving_a_pointer_without_git_lfs_is_an_ordinary_change(captured, lfs_re
     assert b"rename to moved.bin" in captured(move)
 
 
-def test_a_truncated_object_is_replaced(captured, lfs_repo):
+def test_an_ignored_rule_is_refused_too(captured):
+    """`git add` follows an ignored .gitattributes, which never reaches the patch."""
+
+    def edit(workdir):
+        (workdir / ".gitignore").write_text("cache/.gitattributes\n")
+        (workdir / "cache").mkdir()
+        (workdir / "cache" / ".gitattributes").write_text("*.dat filter=lfs -text\n")
+        (workdir / "cache" / "n.dat").write_bytes(ADDED)
+
+    with pytest.raises(LfsRuleAddedError, match="'cache/n.dat' came under Git LFS"):
+        captured(edit)
+
+
+def test_an_unreadable_filter_setting_fails_the_capture(captured, monkeypatch):
+    real = W._run_git
+
+    def timed_out(cmd, **kwargs):
+        if cmd[1:3] == ["config", "--get-regexp"]:
+            return subprocess.CompletedProcess(cmd, 124, b"", b"timed out")
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(W, "_run_git", timed_out)
+    with pytest.raises(PatchCaptureError, match="could not read the Git LFS filter setting"):
+        captured()
+
+
+def test_the_users_diff_settings_do_not_matter(captured, lfs_repo):
+    _git(lfs_repo, "config", "--global", "diff.orderFile", "/nonexistent/order")
+    captured()
+    assert {NEW, ADDED} <= _stored(lfs_repo)
+
+
+@pytest.mark.parametrize("content", [b"", b"x" * len(NEW)], ids=["truncated", "same size"])
+def test_a_damaged_object_is_replaced(captured, lfs_repo, content):
     oid = hashlib.sha256(NEW).hexdigest()
     broken = lfs_repo / ".git/lfs/objects" / oid[:2] / oid[2:4] / oid
     broken.parent.mkdir(parents=True)
-    broken.touch()
+    broken.write_bytes(content)
     captured()
     assert broken.read_bytes() == NEW
 
