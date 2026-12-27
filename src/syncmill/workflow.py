@@ -3655,7 +3655,10 @@ class WorkflowCoordinator:
                     # the node's work. `Supervisor.run` retains on exactly this
                     # exception; a workflow node has no less to lose.
                     try:
-                        _collect_files_changed(result, worktree)
+                        _collect_files_changed(
+                            result, worktree,
+                            keep_lfs=node.id == record.spec.final_node,
+                        )
                     except PatchCaptureError as exc:
                         raise WorkflowError(
                             f"could not capture the patch for node {node.id!r} "

@@ -324,12 +324,15 @@ def _note_stopped(
         pool.note_stopped(index, result.agent_id, worktree)
 
 
-def _collect_files_changed(result: TaskResult, worktree: Worktree) -> None:
+def _collect_files_changed(
+    result: TaskResult, worktree: Worktree, *, keep_lfs: bool = True
+) -> None:
     """Capture the completed winner before its mandatory artifact is persisted.
 
     A gated result was captured by ``_gate_accepts`` before its gate ran, and
     capturing again here would add whatever the gate wrote. If that capture
     failed, this is where it stops the run: only the winner's capture is mandatory.
+    ``keep_lfs=False`` is for a patch that is recorded and never applied.
     """
     if result.gate is not None:
         if result.capture_error is not None:
@@ -340,6 +343,7 @@ def _collect_files_changed(result: TaskResult, worktree: Worktree) -> None:
             worktree.path,
             getattr(worktree, "base_commit", None),
             git_dir=getattr(worktree, "git_dir", None),
+            lfs_root=getattr(worktree, "source_root", None) if keep_lfs else None,
         )
         result.files_changed = list(changes.files)
         result.patch = changes.patch

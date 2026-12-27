@@ -180,6 +180,15 @@ All notable changes to SyncMill are documented here.
   keep the workspace and name its path. An isolated session's checkpoint,
   `room round --lineage branch-from`, `continue` and every apply refuse such a
   result, and leave your checkout and the nested files as they were.
+- Git LFS content an agent writes is no longer lost (#335). A patch holds only a
+  pointer to it, and the content was deleted with the workspace, so `syncmill
+  apply` failed and could leave the file empty. The content is now copied to
+  your repository's own LFS store (`.git/lfs/objects`) when the patch is
+  captured, before you apply anything; no file, branch or index entry changes.
+  Running `git lfs prune` before `syncmill apply` deletes it. A change that
+  also adds the LFS rule for its own file now fails and keeps the workspace,
+  because `git apply` would leave the pointer text in place of the file. In a
+  Room only that member's attempt fails.
 - `syncmill apply` no longer treats the source as untouched when `git apply`
   fails partway, for example on a Git LFS file whose content is missing or on a
   full disk (#335). It now checks the source: if it changed, the run needs
