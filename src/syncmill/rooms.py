@@ -66,6 +66,8 @@ from syncmill.worktree import (
     capture_changes,
     Worktree,
     WorktreePool,
+    CapturedChanges,
+    LfsRuleAddedError,
     PatchCaptureError,
     WorkspaceError,
     capture_repository_snapshot,
@@ -5629,7 +5631,22 @@ class RoomCoordinator:
                     # Every room worktree comes from a control repository; an
                     # unbound one would let Git read the member's own `.git`.
                     raise RoomError(f"room worktree {worktree.path} has no trusted Git binding")
-                changes = capture_changes(worktree.path, base, git_dir=worktree.git_dir)
+                try:
+                    changes = capture_changes(
+                        worktree.path, base, git_dir=worktree.git_dir,
+                        # Only a completed candidate can be applied or branched
+                        # from; the worktree still holds a failed one's files.
+                        lfs_root=(
+                            self.repo_root
+                            if result.status == TaskStatus.COMPLETED
+                            else None
+                        ),
+                    )
+                except LfsRuleAddedError as exc:
+                    # This member's result cannot be kept as a patch; the others can.
+                    changes = CapturedChanges((), "")
+                    result.status = TaskStatus.FAILED
+                    result.error = f"{exc}; the files are in {worktree.path}"
                 files, patch = list(changes.files), changes.patch
                 report = (
                     gate.evaluate(worktree)

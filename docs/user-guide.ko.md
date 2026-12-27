@@ -749,6 +749,15 @@ Ctrl-C를 누르면 에이전트를 멈추고 종료 코드 1로 끝나며, 내 
 repository` 오류로 실패하고 작업 공간을 보존해요. 오류에 나온 경로에서 파일을 복사하거나, 중첩
 저장소를 만들지 말라고 요청해 다시 실행하세요.
 
+Git LFS 파일은 패치에 포인터만 들어가요. 그래서 SyncMill은 패치를 캡처할 때, 아직 적용하기 전에
+에이전트가 쓴 내용을 저장소의 LFS 저장 공간(`.git/lfs/objects`)으로 복사해요. 작업 파일, 브랜치,
+인덱스는 바뀌지 않아요. 두 가지를 알아 두세요.
+
+- `git lfs prune`은 적용한 뒤에 실행하세요. 새 내용을 가리키는 커밋이 아직 없어서 prune이 지워요.
+- 새 LFS 규칙은 `.gitattributes`에 먼저 커밋한 다음, 그 규칙에 해당하는 파일을 에이전트에게
+  맡기세요. 한 변경에 둘 다 들어 있으면 `came under Git LFS in this same change` 오류로 실패하고,
+  파일은 오류에 나온 작업 공간에 남아요.
+
 `apply --detach`, `room round --detach` 같은 분리 백그라운드 worker는 POSIX의
 프로세스·파일 잠금 기능이 필요합니다. 비 POSIX 환경에서는 foreground 실행을 사용하세요.
 

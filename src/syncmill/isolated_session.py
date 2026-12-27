@@ -33,6 +33,7 @@ from syncmill.session import (
     session_exists,
 )
 from syncmill.worktree import (
+    LfsRuleAddedError,
     PatchCaptureError,
     WorkspaceError,
     NESTED_REPOSITORY,
@@ -96,7 +97,7 @@ class IsolatedSessionError(RuntimeError):
 
 
 def _strict_checkpoint_patch(
-    workdir: Path, base_commit: str, control_repo: Path
+    workdir: Path, base_commit: str, control_repo: Path, source_root: Path
 ) -> tuple[list[str], str]:
     """Capture a complete binary patch without touching the session's real index.
 
@@ -106,7 +107,11 @@ def _strict_checkpoint_patch(
     """
     try:
         git_dir = trusted_admin_dir(control_repo, workdir)
-        changes = capture_changes(workdir, base_commit, git_dir=git_dir)
+        changes = capture_changes(
+            workdir, base_commit, git_dir=git_dir, lfs_root=source_root
+        )
+    except LfsRuleAddedError as exc:
+        raise IsolatedSessionError(f"{exc}; the files are in {workdir}") from exc
     except PatchCaptureError as exc:
         raise IsolatedSessionError(str(exc)) from exc
     except WorkspaceError as exc:
@@ -409,7 +414,7 @@ class IsolatedSessionStore:
                 raise IsolatedSessionError("isolated worktree is missing")
             base = value["base_commit"]
             files, patch = _strict_checkpoint_patch(
-                workdir, base, Path(value["control_repo"])
+                workdir, base, Path(value["control_repo"]), self.repo_root
             )
             task = Task(prompt=f"Interactive session checkpoint {session_id}")
             result = TaskResult(
