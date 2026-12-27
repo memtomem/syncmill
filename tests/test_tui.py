@@ -382,6 +382,33 @@ def test_a_failed_reload_does_not_show_the_refused_value(tmp_path, monkeypatch, 
     assert "line 1" in malformed
 
 
+def test_a_failed_team_save_does_not_show_a_refused_value(tmp_path, monkeypatch):
+    toml = tmp_path / "syncmill.toml"
+    app = SyncmillTuiApp(
+        SyncmillConfig(
+            board={"enabled": False}, tui={"state_dir": str(tmp_path / "state")}
+        ),
+        board=None,
+        board_error=None,
+        toml_path=toml,
+    )
+    shown: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: shown.append(message))
+    # Edited after the app loaded its configuration.
+    body = '[board]\nlease_timeout_seconds = "planted"\n'
+    toml.write_text(body, encoding="utf-8")
+
+    app._apply_team(
+        {"name": "new", "agents": "codex", "goals": "", "caps": "", "strategy": None}
+    )
+
+    assert toml.read_text(encoding="utf-8") == body
+    [message] = shown
+    assert "invalid standing alone" in message
+    assert "board.lease_timeout_seconds" in message.split("\n")
+    assert "planted" not in message
+
+
 def test_retry_rebinds_board_and_job_store(tmp_path):
     old_db = tmp_path / "old.db"
     new_db = tmp_path / "new.db"

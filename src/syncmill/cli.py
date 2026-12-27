@@ -302,7 +302,10 @@ def _error_text(exc: click.ClickException) -> str:
     for cause in _error_chain(exc) or ():
         output = getattr(cause, "command_output", None)
         if isinstance(cause, ValidationError):
-            body, lines = str(cause), validation_lines(cause)
+            lines = validation_lines(cause)
+            # teamfile puts the rebuilt report in its message, not pydantic's.
+            rebuilt = "\n".join(lines)
+            body = rebuilt if message.endswith(rebuilt) else str(cause)
         elif isinstance(output, str) and output:
             body, lines = output, _output_lines(output)
         else:
