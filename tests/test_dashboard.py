@@ -543,6 +543,28 @@ def test_a_failed_reload_does_not_show_the_refused_value(
     drive(scenario())
 
 
+def test_a_failed_team_save_does_not_show_a_refused_value(
+    board, clock, tmp_path, monkeypatch
+):
+    async def scenario():
+        app, p = make_team_app(board, clock, tmp_path)
+        shown: list[str] = []
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            monkeypatch.setattr(app, "notify", lambda message, **_: shown.append(message))
+            # Edited after the app loaded its configuration.
+            p.write_text('[board]\nlease_timeout_seconds = "planted"\n', encoding="utf-8")
+            before = p.read_text(encoding="utf-8")
+            assert not app._apply_team_save({"name": "new", "agents": "codex"})
+            assert p.read_text(encoding="utf-8") == before
+            assert shown == [app.last_team_error]
+        assert "invalid standing alone" in shown[0]
+        assert "board.lease_timeout_seconds" in shown[0].split("\n")
+        assert "planted" not in shown[0]
+
+    drive(scenario())
+
+
 def test_reload_teams_survives_a_malformed_toml(board, clock, tmp_path):
     async def scenario():
         # A mid-edit malformed syncmill.toml (tomllib raises a ValueError

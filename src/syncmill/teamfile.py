@@ -297,7 +297,7 @@ def build_team(
             capabilities={k: list(v) for k, v in (capabilities or {}).items()},
         )
     except ValidationError as exc:
-        raise TeamFileError(f"invalid team profile:\n{exc}")
+        raise TeamFileError("\n".join(["invalid team profile:", *validation_lines(exc)]))
 
 
 def validate_team_save(
@@ -376,10 +376,11 @@ def _validate_file_standalone(path: Path, name: str, team: TeamConfig) -> None:
     try:
         file_cfg = _FileOnly()
     except ValidationError as exc:
-        raise TeamFileError(
+        head = (
             f"{path} has a team profile that is invalid standing alone (an "
-            f"environment override currently masks it):\n{exc}"
+            f"environment override currently masks it):"
         )
+        raise TeamFileError("\n".join([head, *validation_lines(exc)]))
     try:
         check_team_goals({**file_cfg.teams, name: team})
     except ValueError as exc:
