@@ -744,3 +744,11 @@ def test_setup_runs_in_the_sandbox_and_leaves_no_links(repo, uv, tmp_path):
     assert wrote == [pair.old.source, pair.new.source]
     assert (pair.new.source / "made.py").is_file()
     assert not any(p.is_symlink() for p in pair.new.source.rglob("*"))
+
+
+@pytest.mark.parametrize("path, rank", [
+    ("CHANGES.rst", 0), ("docs/versionhistory.rst", 0), ("docs/release-history.md", 0),
+    ("changes/123.fix.md", 1), ("docs/histogram.rst", None), ("demo/history.py", None),
+])
+def test_where_authors_announce_changes(path, rank):
+    assert check_env._news_rank(path) == rank

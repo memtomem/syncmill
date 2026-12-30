@@ -994,7 +994,7 @@ _CODE = {
 _PACKAGING = {".toml", ".cfg", ".ini", ".in", ".lock", ".json", ".yaml", ".yml", ".typed"}
 _TEXT = {".md", ".rst", ".txt", ".html", ".css", ".ipynb", ""}
 _NEWS_RE = re.compile(
-    r"(news|changes?|change-?_?logs?|history|releases?([-_]?notes?)?|what-?s-?_?new)"
+    r"(news|changes?|change-?_?logs?|(version[-_]?|release[-_]?)?history|releases?([-_]?notes?)?|what-?s-?_?new)"
     r"(\.d)?([-_.]?v?\d.*)?", re.I,
 )
 

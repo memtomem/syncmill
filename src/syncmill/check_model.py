@@ -114,6 +114,8 @@ class Verdict:
     reason: str
     severity: int = 0  # 0 (nobody would notice) .. 3 (common use broken)
     by: str = ""
+    evidence: str = ""  # what shows "intended": announcement, new-tests or old-version
+    chance: int | None = None  # per cent: a later release has to correct it
 
 
 @dataclass(frozen=True)
@@ -135,5 +137,5 @@ class CheckReport:
     intended: tuple[Finding, ...]
     tried: dict[str, int] = field(default_factory=dict)  # what was run, by kind
     notes: tuple[str, ...] = ()  # what was NOT covered, one line each
-    minor: tuple[Finding, ...] = ()  # accidents too rare to stop a release
+    minor: tuple[Finding, ...] = ()  # accidents nobody would hold the release for
     schema_version: int = REPORT_SCHEMA_VERSION

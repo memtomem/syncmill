@@ -35,13 +35,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from syncmill.agents import scrub_prompt_text
-from syncmill.check_model import Observation, Outcome, Pair, Probe, Verdict
+from syncmill.check_model import Finding, Observation, Outcome, Pair, Probe, Verdict
 
 #: Directory under the check directory that hunters work in: ``old/`` and
 #: ``new/`` (sources to read), ``change.diff``, and one scratch directory per
 #: task holding ``part.diff``. ``check`` fills it; the runner is ``<root>/run``
 #: (``check_env.write_runner``).
 WORK_DIR = "work"
+#: Where judges work. ``check`` puts every script there that a prompt shows, as
+#: a prompt has no room for a long one.
+JUDGE_DIR = "judge"
 
 #: One argv element holds the whole prompt; Linux stops at 128 KiB
 #: (``strategies.base._PROMPT_MAX_BYTES`` leaves the same headroom).
@@ -76,6 +79,14 @@ class HuntTask:
 class Judged:
     verdict: Verdict
     cause: str = ""
+
+
+@dataclass(frozen=True)
+class Decision:
+    """How likely (per cent) it is that a later release corrects a finding."""
+
+    chance: int
+    reason: str = ""
 
 
 # ── The prompts ──────────────────────────────────────────────────────────
@@ -135,8 +146,13 @@ float, None, a subclass; empty, one item, duplicates, large; trailing newline or
 whitespace; positional and by keyword
    - what comes out: type, order, repr, the exception type, and what was already \
 delivered before an error
+   - every option, flag and setting the change can reach, one at a time and with \
+empty input, not only the ones the diff names
+   - side effects: how often and in which order files are written and flushed, \
+callbacks called, connections closed, warnings given
+   - time and memory with 10 and 100 times the data
    - what users do with the objects: subclass them (own `__init__`, `__slots__`, \
-overridden methods), copy, deepcopy, pickle, weakref, compare, wrap, decorate twice, \
+overriding the hooks and underscore methods the package calls), copy, deepcopy, pickle, weakref, compare, wrap, decorate twice, \
 introspect, patch in a test
    - objects users hand in that implement only some of the optional methods, or lack \
 attributes such as `__name__`
@@ -276,6 +292,63 @@ Reply with one JSON object and nothing after it, one entry per script:
 {announcement}
 
 ## The scripts
+{items}"""
+
+
+DECIDE_PROMPT = """\
+You maintain {name}. Release {new} is about to replace {old} for everyone, and this \
+list of differences landed on your desk. Every script below was run on both versions \
+several times: it works on OLD and not the same on NEW. That part is settled. What is \
+left is a forecast for each: how likely is it that a later release of yours corrects \
+this one? Someone has to come across it first, a user, a project that builds on {name} \
+or you yourself, and then you have to agree that it needs correcting.
+
+{data_rule}
+
+## How to forecast
+Read the code change behind each item first (sources: OLD {old_source}, NEW \
+{new_source}). The script is only one way to reach it. Ask what else reaches the same \
+line, and who. Then weigh:
+1. Who writes such code? Think of the projects that depend on {name} and of what its \
+README shows. Documented use and use by plain public names count in full. Code that \
+patches, overrides or inspects internals, or needs a setting, input or environment few \
+have, counts little, unless what happens to those few is very bad.
+2. What happens to them? Very bad: the package cannot be imported or started, a \
+supported call always fails, a result is silently wrong or data is lost, a security \
+check lets through what it used to stop, something hangs or slows from seconds to \
+minutes. Bearable: other wording, another error type for input that failed before, \
+cosmetic output, a stricter check on input that was never valid.
+Some faults get corrected however few meet them, because whoever comes across one, \
+you included, does not leave it: a hole in a security check, lost or silently wrong \
+data, a hang, an import that fails.
+3. Would you side with them? If you changed it on purpose you would mostly explain, not \
+revert: a deliberate new error message, a new option for the old behaviour, updated \
+docs or an announcement all show purpose. You would still give in when working code \
+of many people broke. A side effect nobody thought of you would simply fix.
+
+Be sober. In past lists about one item in twelve was corrected within two months, and \
+most releases had none. Being right about the difference is not enough: \
+most real differences are never noticed. Judge each item by itself. The numbers matter: \
+of ten items at 70, seven should end up corrected.
+
+## Answer
+Reply with one JSON object and nothing after it, one entry per item:
+```json
+{{"decisions": [
+  {{"id": "D1",
+   "who": "who is hit and what they were doing",
+   "loss": "what goes wrong for them",
+   "side": "what you would answer them",
+   "chance": 0,
+   "reason": "one plain sentence for the report: what breaks for whom"}}
+ ]}}
+```
+`chance`: 0 to 100.
+
+## What was announced
+{announcement}
+
+## The differences
 {items}"""
 
 
@@ -858,11 +931,31 @@ def _outcome_text(outcome: Outcome, budget: int) -> str:
     return "\n".join(lines)
 
 
+def script_name(probe: Probe) -> str:
+    """A file name that says nothing about who wrote the script."""
+    return hashlib.sha256(probe.code.encode("utf-8", errors="replace")).hexdigest()[:12] + ".py"
+
+
 def judge_task(pair: Pair, observations: Sequence[Observation]) -> str:
     """The judging prompt for ``observations``, which it numbers D1, D2, ....
 
     Who found a difference, how sure they were and what they argued stay out of
     it. A note from a scanner is a fact about the author's tests, so it stays."""
+    return _case_prompt(JUDGE_PROMPT, pair, observations)
+
+
+def decide_task(pair: Pair, findings: Sequence[Finding]) -> str:
+    """The last question: which of these would hold the release? The judge's
+    opinion stays out; the titles folded into a finding show its reach."""
+    return _case_prompt(
+        DECIDE_PROMPT, pair, [f.observation for f in findings], [f.also for f in findings]
+    )
+
+
+def _case_prompt(
+    template: str, pair: Pair, observations: Sequence[Observation],
+    also: Sequence[Sequence[str]] = (),
+) -> str:
     copies = pair.root / WORK_DIR  # without the files an agent would obey
     sources = [
         copies / side.name if (copies / side.name).is_dir() else side.source
@@ -874,6 +967,9 @@ def judge_task(pair: Pair, observations: Sequence[Observation]) -> str:
     announcement = (
         _fenced(_clip(announced, _ANNOUNCEMENT_MAX_BYTES * 2))
         if announced
+        else "The package ships no notes about this change. They may exist elsewhere, so their "
+        "absence is no sign of an accident; look in the new source for signs of purpose."
+        if template is DECIDE_PROMPT
         else "Nothing was found, so no difference below can be called announced."
     )
 
@@ -882,9 +978,10 @@ def judge_task(pair: Pair, observations: Sequence[Observation]) -> str:
         for number, seen in enumerate(observations, 1):
             probe = seen.probe
             wanted = _words(f"{probe.area} {probe.code} {seen.new.error}")
+            shortened = f"shortened here; the whole script: {pair.root / JUDGE_DIR / script_name(probe)}"
             blocks = [
                 f"### D{number}",
-                "Script:\n" + _fenced(_clip(probe.code, per_item // 3)),
+                "Script:\n" + _fenced(_clip(probe.code, per_item // 3, shortened)),
                 "Result on OLD:\n" + _fenced(_outcome_text(seen.old, per_item // 8)),
                 "Result on NEW:\n" + _fenced(_outcome_text(seen.new, per_item // 8)),
             ]
@@ -899,8 +996,11 @@ def judge_task(pair: Pair, observations: Sequence[Observation]) -> str:
                 if tests
                 else "No change to the author's tests mentions the same names."
             )
+            if also and also[number - 1]:
+                more = "\n".join(f"- {_one_line(title, 160)}" for title in also[number - 1][:6])
+                blocks.append("Other scripts with the same cause:\n" + _fenced(more))
             items.append("\n".join(blocks))
-        return JUDGE_PROMPT.format(
+        return template.format(
             name=_one_line(pair.name, 80),
             old=_one_line(pair.old.version, 60),
             new=_one_line(pair.new.version, 60),
@@ -967,6 +1067,20 @@ def evidence_holds(pair: Pair, where: str, quote: str) -> bool:
     return False
 
 
+def parse_decisions(output: str, count: int) -> list[Decision | None]:
+    """One entry per finding, ``None`` where the answer gives no chance."""
+    results: list[Decision | None] = [None] * count
+    for entry in _answer(output, ("decisions",))[1]:
+        number = re.fullmatch(r"\s*D?0*(\d{1,6})\s*", str(entry.get("id", "")), re.IGNORECASE)
+        chance = re.fullmatch(r"\s*(\d{1,3})(?:\.\d*)?\s*%?\s*", str(entry.get("chance")))
+        if number is None or chance is None or int(chance[1]) > 100:
+            continue
+        index = int(number[1]) - 1
+        if 0 <= index < count:
+            results[index] = Decision(int(chance[1]), _one_line(entry.get("reason") or "", 500))
+    return results
+
+
 def _severity(entry: dict) -> int:
     """The stated severity, held to what the judge wrote to justify it: a script
     no real program contains, or one that needs two rare things at once, may be
@@ -998,18 +1112,20 @@ def parse_verdicts(
             continue
         reason = _one_line(entry.get("reason") or entry.get("maintainer_reply") or "", 500)
         severity = _severity(entry)
+        shown = ""
         if judgement == "intended":
             evidence = entry.get("evidence")
             evidence = evidence if isinstance(evidence, dict) else {}
             where = str(evidence.get("where") or "").strip().lower()
             quote = str(evidence.get("quote") or "")
             if evidence_holds(pair, where, quote):
+                shown = where
                 reason = f'{reason} ({where}: "{_one_line(quote, 200)}")'.strip()
             else:
                 judgement = "unclear"
                 reason = f"Called intended, but no supporting line was found. {reason}".strip()
         results[index] = Judged(
-            Verdict(judgement=judgement, reason=reason, severity=severity, by=by),  # type: ignore[arg-type]
+            Verdict(judgement, reason, severity, by, shown),  # type: ignore[arg-type]
             cause=_one_line(entry.get("cause") or "", 120),
         )
     return results

@@ -80,6 +80,8 @@ Mode = Literal["agents", "manual", "scanners"]
 
 EXIT_CODES = {"no_break_found": 0, "breaks": 1, "incomplete": 2}
 
+_DECIDE = "decide"  # the task that asks what would hold the release
+_MAX_DECIDED = 20  # differences weighed in it; one prompt has room for no more
 _HEAVY = ("old", "new", "tools", "work", "judge", "replay", "scan", ".work", "run")
 _OUTPUT_SHOWN_CHARS = 4000
 _COPY_FILE_MAX_BYTES = 5 * 1024 * 1024
@@ -545,6 +547,16 @@ def _signature(seen: Observation) -> tuple:
     return ("output", seen.probe.area, seen.old.stdout, seen.new.stdout)
 
 
+def _judges_place(pair: Pair, seen: Sequence[Observation]) -> Path:
+    """The judges' working directory, with every script they are shown."""
+    place = _workspace(pair.root / check_hunt.JUDGE_DIR)
+    for observation in seen:
+        path = place / check_hunt.script_name(observation.probe)
+        if not path.exists():
+            _write(path, observation.probe.code)
+    return place
+
+
 def _judge(
     pair: Pair, seen: Sequence[Observation], options: Options, work: _Work
 ) -> list[check_hunt.Judged]:
@@ -588,7 +600,7 @@ def _judge(
         groups.setdefault(tuple(a.agent_id for a in judges(index)), []).append(index)
     batches: dict[str, list[int]] = {}
     questions: list[_Question] = []
-    cwd = _workspace(pair.root / "judge")
+    cwd = _judges_place(pair, [seen[i] for i in chosen])
     for indexes in groups.values():
         for start in range(0, len(indexes), check_hunt.JUDGE_BATCH):
             batch = indexes[start : start + check_hunt.JUDGE_BATCH]
@@ -695,6 +707,68 @@ def _tried(
     return {name: count for name, count in tried.items() if count}
 
 
+def _decide(
+    pair: Pair, findings: Sequence[Finding], options: Options, work: _Work
+) -> tuple[tuple[Finding, ...], tuple[Finding, ...]]:
+    """Which findings would hold the release, and all the others.
+
+    The judge says whether a difference was meant. Whether it matters is another
+    question, asked once for the whole list: seen one by one, rare and serious
+    look like rare and harmless. A change the author meant and tested but did
+    not announce is on the list too, because users only read the announcement."""
+    asked = [
+        f for f in findings
+        if f.verdict.severity and (
+            f.verdict.judgement != "intended" or f.verdict.evidence == "new-tests"
+        )
+    ]
+    asked.sort(key=lambda f: (
+        f.verdict.judgement != "accidental", -f.verdict.severity, -f.observation.probe.confidence,
+    ))
+    if len(asked) > _MAX_DECIDED:
+        work.notes.append(
+            f"Not weighed, over the limit of {_MAX_DECIDED}: "
+            + _count(len(asked) - _MAX_DECIDED, "less likely difference")
+        )
+        asked = asked[:_MAX_DECIDED]
+    if not asked:
+        return (), tuple(findings)
+    place = _judges_place(pair, [f.observation for f in asked])
+    prompt = check_hunt.decide_task(pair, asked)
+    _save_prompt(pair.root, _DECIDE, prompt)
+
+    def usable(task_id: str, output: str) -> bool:
+        return all(check_hunt.parse_decisions(output, len(asked)))
+
+    if options.agents:
+        options.say(f"Deciding whether {_count(len(asked), 'difference')} would hold the release")
+        # Best someone new to the case, then a judge, last the hunter.
+        judged = Counter(f.verdict.by for f in asked)
+        hunted = Counter(_hunter(f.observation.probe) for f in asked)
+        agents = sorted(options.agents, key=lambda a: (hunted[a.agent_id], judged[a.agent_id]))
+        question = _Question(_DECIDE, prompt, tuple(agents), place)
+        _ask(pair.root, [question], usable, options.config.judge_timeout_seconds, options, work)
+    decisions = check_hunt.parse_decisions(_read_answer(pair.root, _DECIDE)[1], len(asked))
+    if not all(decisions):
+        work.problems.append(
+            f"Nobody has decided yet what would hold the release: no complete answer to "
+            f"tasks/{_DECIDE}.md"
+        )
+    held, rest = [], [f for f in findings if f not in asked]
+    for finding, decision in zip(asked, decisions):
+        if decision is None:
+            rest.append(finding)
+            continue
+        verdict = replace(finding.verdict, chance=decision.chance)
+        holds = decision.chance >= options.config.hold_at
+        if holds or verdict.judgement == "accidental":
+            verdict = replace(verdict, reason=decision.reason or verdict.reason)
+        (held if holds else rest).append(replace(finding, verdict=verdict))
+    for group in (held, rest):
+        group.sort(key=lambda f: -(f.verdict.chance or 0))
+    return tuple(held), tuple(rest)
+
+
 def _conclude(
     pair: Pair, tasks: Sequence[dict], scanned: Sequence[Observation], tools: Tools,
     options: Options, work: _Work,
@@ -719,17 +793,15 @@ def _conclude(
         for seen, judged in zip(regressions, _judge(pair, regressions, options, work))
     ]
 
-    def group(wanted: Callable[[Verdict], bool]) -> tuple[Finding, ...]:
-        return tuple(fold([f for f in findings if wanted(f.verdict)]))
-
     if probes and not any(o.stable and o.old.ok for o in (*scanned, *hunted)):
         work.problems.append(
             "None of the scripts worked on the old version, so nothing was compared"
         )
-    bar = options.config.fail_severity
-    # Folded together first: a rare form of a common break belongs to that break.
-    accidents = group(lambda v: v.judgement == "accidental" and v.severity > 0)
-    breaks = tuple(f for f in accidents if f.verdict.severity >= bar)
+    breaks, others = _decide(pair, fold(findings), options, work)
+
+    def group(wanted: Callable[[Verdict], bool]) -> tuple[Finding, ...]:
+        return tuple(f for f in others if wanted(f.verdict))
+
     read = sum(check_hunt.is_whole_answer(_read_answer(root, t["id"])[1]) for t in tasks)
     shortened = sum(bool(t.get("shortened")) for t in tasks)
     if shortened and hunting:
@@ -756,7 +828,7 @@ def _conclude(
             lambda v: v.judgement == "unclear" or (v.judgement == "accidental" and not v.severity)
         ),
         intended=group(lambda v: v.judgement == "intended"),
-        minor=tuple(f for f in accidents if f.verdict.severity < bar),
+        minor=group(lambda v: v.judgement == "accidental" and v.severity > 0),
         tried=_tried(work.scans, scanned, hunted, read),
         notes=tuple(dict.fromkeys((*work.problems, *work.notes))),
     )
@@ -923,13 +995,6 @@ def run_commits(
 
 # ── The report ───────────────────────────────────────────────────────────
 
-_SEVERITY = {
-    3: "common use, many projects would hit it",
-    2: "ordinary use of a less central feature",
-    1: "unusual but legitimate use",
-    0: "hardly anyone would notice",
-}
-
 
 def answer_sentence(report: CheckReport) -> str:
     """The answer first, in one sentence, without promising more than was seen."""
@@ -954,16 +1019,19 @@ def answer_sentence(report: CheckReport) -> str:
         )
     listed = [
         _count(len(group), noun)
-        for group, noun in ((report.minor, "rare break"), (report.unclear, "open difference"))
+        for group, noun in ((report.minor, "smaller break"), (report.unclear, "open difference"))
         if group
     ]
     also = f"; {' and '.join(listed)} listed below" if listed else ""
+    top = max((f.verdict.chance or 0 for f in (*report.minor, *report.unclear)), default=0)
+    if top:
+        also += f", at most a {top}% chance that one has to be corrected later"
     basis = ", ".join(
         f"{name}: {report.tried[name]:,}" for name in (_READ, _SAME, _DIFFERS)
         if report.tried.get(name)
     )
     return (
-        f"No break that ordinary use would hit was found in {report.name} {old} to {new}"
+        f"No break worth holding the release for was found in {report.name} {old} to {new}"
         f"{f' ({basis})' if basis else ''}{also}."
     )
 
@@ -1015,6 +1083,9 @@ def render(report: CheckReport, *, markdown: bool = True) -> str:
         seen, verdict = finding.observation, finding.verdict
         by = f" (judged by {inline(verdict.by)})" if verdict.by else ""
         lines = [f"{inline(verdict.reason) or 'No reason given.'}{by}"]
+        if verdict.chance is not None:
+            lines += ["", f"Estimated chance that a later release has to correct it: "
+                          f"{verdict.chance}%."]
         if finding.also:
             lines += ["", "Same cause:", *(f"- {inline(title)}" for title in finding.also)]
         return [
@@ -1030,10 +1101,10 @@ def render(report: CheckReport, *, markdown: bool = True) -> str:
         out += heading(2, "What breaks")
         for number, finding in enumerate(report.breaks, 1):
             out += heading(3, f"{number}. {inline(finding.observation.probe.title)}")
-            out += [f"How common: {_SEVERITY[finding.verdict.severity]}.", "", *details(finding)]
+            out += details(finding)
     if report.minor:
         out += heading(2, "Smaller breaks")
-        out += ["Accidents too, but only unusual code would notice. They do not change the answer."]
+        out += ["Accidents too, but nothing to hold the release for. They do not change the answer."]
         for finding in report.minor:
             out += heading(3, inline(finding.observation.probe.title))
             out += details(finding)

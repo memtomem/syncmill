@@ -79,13 +79,24 @@ class Hunter(FakeAgent):
         self.verdicts = verdicts or {}
         self.hunts: list[str] = []
         self.judged: list[str] = []
+        self.decided: list[str] = []
         self.lock = threading.Lock()
 
     def execute(self, prompt, workdir, timeout):
         result = super().execute(prompt, workdir, timeout)
         if result.status is not TaskStatus.COMPLETED:
             return result
-        if '"verdicts"' in prompt:
+        if '"decisions"' in prompt:
+            self.decided.append(prompt)
+            entries = [
+                {"id": f"D{number}", "chance": 80 if any(
+                    marker in item and severity > 1
+                    for marker, (_, severity, *_rest) in self.verdicts.items()
+                ) else 10, "reason": "weighed"}
+                for number, item in enumerate(prompt.split("\n### D")[1:], 1)
+            ]
+            result.output = json.dumps({"decisions": entries})
+        elif '"verdicts"' in prompt:
             self.judged.append(prompt)
             entries = []
             for number, item in enumerate(prompt.split("\n### D")[1:], 1):
@@ -202,7 +213,7 @@ def test_what_does_not_reproduce_is_dropped(pair):
     )
     assert report.answer == "no_break_found"
     assert report.breaks == report.unclear == report.intended == ()
-    assert "No break that ordinary use would hit was found" in check.answer_sentence(report)
+    assert "No break worth holding the release for was found" in check.answer_sentence(report)
     assert "Lists fail" not in check.render(report)
 
 
@@ -340,7 +351,7 @@ def test_finishing_repeats_only_the_scans_that_failed(pair):
     assert len(ran) == 3
 
 
-def test_answers_written_by_hand_in_two_rounds(pair):
+def test_answers_written_by_hand_in_three_rounds(pair):
     by_hand = options(mode="manual")
     assert check.start(pair, by_hand, tools()) is None
     root = pair.root
@@ -359,9 +370,13 @@ def test_answers_written_by_hand_in_two_rounds(pair):
     (root / "answers" / "judge-01.json").write_text(answer)
 
     replays = []
-    report = check.finish(
-        root, by_hand, tools(lambda *a, **k: replays.append(a) or run_both(*a, **k))
-    )
+    counted = tools(lambda *a, **k: replays.append(a) or run_both(*a, **k))
+    report = check.finish(root, by_hand, counted)
+    assert report.answer == "incomplete" and not report.breaks
+    assert any("tasks/decide.md" in note for note in report.notes)
+    prompt = (root / "tasks" / "decide.md").read_text()
+    (root / "answers" / "decide.json").write_text(judge.execute(prompt, root, 1).output)
+    report = check.finish(root, by_hand, counted)
     assert report.answer == "breaks" and report.breaks[0].verdict.by == "hand"
     assert replays == []  # nothing changed, so nothing is run again
 
@@ -441,6 +456,52 @@ def test_ranking_is_severity_then_confidence():
     assert titles(folded) == ["common", "doubtful", "rare"]
 
 
+class Decider(Hunter):
+    """Judges like ``Hunter``; decides ``chance`` for every item."""
+
+    def __init__(self, choice, verdicts=VERDICTS, probes=()):
+        super().__init__("codex", probes, verdicts)
+        self.choice = choice
+
+    def execute(self, prompt, workdir, timeout):
+        result = super().execute(prompt, workdir, timeout)
+        if '"decisions"' in prompt:
+            count = len(prompt.split("\n### D")) - 1
+            result.output = json.dumps({"decisions": [
+                {"id": f"D{n}", "chance": self.choice, "reason": "phones ring"}
+                for n in range(1, count + 1)
+            ]})
+        return result
+
+
+def test_a_tested_change_that_nobody_announced_can_hold_the_release(pair):
+    (pair.new.source / "tests").mkdir(exist_ok=True)
+    line = "assert refuses(demo.total, generator)"
+    (pair.new.source / "tests" / "test_new.py").write_text(f"def test_x():\n    {line}\n")
+    tested = {"where": "new-tests", "quote": line}
+    decider = Decider(50, {"for x in": ("intended", 1, "slices", tested)})
+    report = check.start(pair, options(Hunter("claude", FOUND[:1]), decider), tools())
+    assert report.answer == "breaks"
+    assert report.breaks[0].verdict.evidence == "new-tests"
+    assert report.breaks[0].verdict.reason == "phones ring"
+
+
+def test_an_announced_change_is_never_put_up_for_decision(pair):
+    decider = Decider(50, {"label('a')": VERDICTS["label('a')"]})
+    report = check.start(
+        pair, options(Hunter("claude", [f for f in FOUND if "label('a')" in f["code"]]), decider),
+        tools(run_both, ("none", lambda pair, sandbox: [])),
+    )
+    assert report.answer == "no_break_found" and not decider.decided
+
+
+def test_without_a_decision_the_check_is_not_finished(pair):
+    report = check.start(pair, options(Decider("perhaps", probes=FOUND)), tools())
+    assert report.answer == "incomplete" and not report.breaks
+    assert "Generators are refused" in titles(report.minor)
+    assert any("decide" in note for note in report.notes)
+
+
 def test_a_rare_accident_is_listed_and_does_not_fail_the_check(pair):
     rare = VERDICTS | {"for x in": ("accidental", 1, "slices its input", NONE)}
     judge = Hunter("codex", [], rare)
@@ -448,7 +509,7 @@ def test_a_rare_accident_is_listed_and_does_not_fail_the_check(pair):
     assert report.answer == "no_break_found" and not report.breaks
     assert "Generators are refused" in titles(report.minor)
     assert "Smaller breaks" in check.render(report)
-    assert "rare break" in check.answer_sentence(report)
+    assert "smaller break" in check.answer_sentence(report)
 
 
 def test_folding_needs_the_same_cause_and_the_same_judgement():

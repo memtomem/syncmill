@@ -824,12 +824,13 @@ scripts on both. Scanners look for names, arguments and behaviour that got lost.
 agents read the change and write scripts for what a user might hit. Each script runs
 again here, in a sandbox without network and without your home directory, and only a
 difference that shows up every time counts. A second judgement, by another agent when
-you have one, separates accidents from changes the author announced.
+you have one, separates accidents from changes the author announced. A last question
+asks, for each difference, how likely it is that a later release has to correct it. From
+35% on it counts as a break (`hold_at` under `[check]`; lower is stricter).
 
 The report starts with the answer. For each break it gives the script and both outputs.
-Accidents that only unusual code would hit are listed as smaller breaks and do not change
-the answer; read them too, or set `fail_severity = 1` under `[check]`. Then it lists what
-was tried and what was not. "No break found" describes what was
+Less likely ones are listed as smaller breaks and do not
+change the answer; read them too. Then it lists what was tried and what was not. "No break found" describes what was
 tried; it is not a proof.
 
 | Exit code | Meaning |
@@ -845,7 +846,7 @@ tried; it is not a proof.
 - `--setup "CMD"` prepares an exported tree (`change` and `run`).
 - `--json`, `--output FILE` and `--keep` control the report and the check directory.
 
-A default check makes up to 8 hunting calls plus the judging calls; `[check]` in
+A default check makes up to 8 hunting calls plus the judging calls and one deciding call; `[check]` in
 `syncmill.toml` sets the limits. It compares Python code. It needs
 [uv](https://docs.astral.sh/uv/) and, on Linux, bubblewrap (`apt install bubblewrap`).
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from syncmill import check_hunt
-from syncmill.check_model import Observation, Outcome, Pair, Probe, Side
+from syncmill.check_model import Finding, Observation, Outcome, Pair, Probe, Side, Verdict
 
 
 def make_pair(
@@ -142,7 +142,9 @@ def test_prompts_fit_one_argument(tmp_path):
     known = [seen(f"name {i} is gone {'x' * 300}", origin="surface") for i in range(500)]
     for task in check_hunt.hunt_tasks(pair, known, 4):
         assert len(task.prompt.encode()) <= check_hunt.PROMPT_MAX_BYTES
-    prompt = check_hunt.judge_task(pair, [seen(code="x = 1\n" * 5000)] * 8)
+    long = seen(code="x = 1\n" * 5000)
+    prompt = check_hunt.judge_task(pair, [long] * 8)
+    assert str(pair.root / "judge" / check_hunt.script_name(long.probe)) in prompt
     assert len(prompt.encode()) <= check_hunt.PROMPT_MAX_BYTES
 
 
@@ -360,3 +362,27 @@ def test_unreadable_verdicts_stay_open(pair, text):
 )
 def test_severity_is_held_to_its_own_justification(extra, severity):
     assert check_hunt._severity({"severity": 3, **extra}) == severity
+
+
+def test_a_decision_needs_an_item_and_a_chance():
+    answer = json.dumps({"decisions": [
+        {"id": "D1", "chance": 70, "reason": "logins fail"},
+        {"id": "2", "chance": "15%"},
+        {"id": "D3", "chance": 130},
+        {"id": "D4", "chance": None},
+        {"id": "D9", "chance": 50},
+    ]})
+    assert check_hunt.parse_decisions(answer, 5) == [
+        check_hunt.Decision(70, "logins fail"), check_hunt.Decision(15), None, None, None,
+    ]
+
+
+def test_the_decider_sees_neither_the_judge_nor_the_hunter(tmp_path):
+    pair = make_pair(tmp_path, {"demo.py": "A = 1\n"}, {"demo.py": "A = 2\n"})
+    probe = Probe("p1", "A is 2", "import demo\nprint(demo.A)\n", "hunter:x", "demo.A",
+                  "surely a bug", 0.9)
+    seen = Observation(probe, Outcome(0, "1\n", ""), Outcome(0, "2\n", ""), 3, True, True)
+    finding = Finding(seen, Verdict("accidental", "a judge's opinion", 3), "cause", ("Another way",))
+    prompt = check_hunt.decide_task(pair, [finding])
+    assert "Another way" in prompt and "absence is no sign of an accident" in prompt
+    assert "surely a bug" not in prompt and "a judge's opinion" not in prompt

@@ -15,7 +15,9 @@ prepare both versions        check_env.py       two environments, one set of dep
   -> hunting tasks           check_hunt.py      one prompt per part of the change
   -> replay every script     check_replay.py    both versions, sandboxed
   -> judge                   check_hunt.py      accidental / intended / unclear
-  -> fold by cause, rank     check.py           report, exit code
+  -> fold by cause           check.py
+  -> forecast                check_hunt.py      chance that a later release corrects it
+  -> rank                    check.py           report, exit code
 ```
 
 | Module | Holds |
@@ -25,7 +27,7 @@ prepare both versions        check_env.py       two environments, one set of dep
 | `check_sandbox.py`, `check_guard.py` | Bubblewrap on Linux, `sandbox-exec` on macOS, and the watcher that ends whatever a script leaves behind |
 | `check_scan.py` | Lost names, narrower signatures, and calls recorded from the old tests and docs, replayed with one small change each |
 | `check_replay.py` | Runs a script on both sides and decides whether the difference is real and stable |
-| `check_hunt.py` | The hunting and judging prompts, and tolerant readers of the answers |
+| `check_hunt.py` | The hunting, judging and deciding prompts, and tolerant readers of the answers |
 | `check.py` | Order of work, resuming, folding, ranking, rendering |
 
 ## Rules that must hold
@@ -42,15 +44,25 @@ prepare both versions        check_env.py       two environments, one set of dep
 - **"Intended" needs a quotation** from the announcement, from a test the author
   changed for the new version, or from a warning in the old one, and a program looks
   the quotation up. Without it the difference is `unclear`.
-- **Only an accident that ordinary use would hit makes the answer "breaks"**
-  (`[check] fail_severity`, default 2). Rarer accidents are listed as smaller breaks;
-  `unclear` and `intended` are listed too. None of these changes the exit code to 1.
-  The judge must name a kind of program that contains the code and list the rare things
-  it needs. `_severity` caps the severity when no program is named or two rare things
-  must coincide.
+- **Only a likely correction makes the answer "breaks".** Whether a difference was meant and
+  whether it matters are two questions. The judge answers the first, item by item. The
+  second, `tasks/decide.md`, puts the whole folded list to one reader who answers as the
+  maintainer: how likely is it that a later release has to correct this? From `[check]
+  hold_at` per cent (35) on, it is a break. In the first sealed test one severity scale
+  did both jobs, and a one-time code that worked twice came out as "rare". A plain
+  "hold or not" was tried on those releases too and stopped half of the good ones; a
+  number ranks them, and the cut-off can be chosen on data. The prompt gives the base
+  rate (about one difference in twelve); without it every real difference looks urgent.
+  Everything that is not held is listed too and does not change the exit code to 1.
+- **A change that only the author's new tests show can still be held.** People who
+  upgrade read the announcement, not the tests. A change that is announced, or that the
+  old version warned about, is never put up for decision.
+- **The judge's severity only orders the list** and leaves out what nobody would notice
+  (0). `_severity` caps it when no program is named or two rare things must coincide.
+  The decider sees neither the severity nor the judge's opinion.
 - **Exit codes:** 0 no accidental break found, 1 breaks, 2 not finished. An error
   is always 2, because 1 already means something. A check in which no script worked
-  on the old version, or whose differences nobody judged, is not finished.
+  on the old version, or whose differences nobody judged or decided on, is not finished.
 - **Strangers' code runs only in the sandbox:** no network, no home directory, a
   fixed environment, nothing writable but one scratch directory. This includes
   building a package that has no wheel. No sandbox means the check refuses to start.
