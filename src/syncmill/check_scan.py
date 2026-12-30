@@ -2652,6 +2652,7 @@ def _lay_out(lab: _Lab, side: Side, label: str) -> tuple[Path, Path, list[str]]:
     inside = _package_dirs(lab.pair, source)
     site = _site_packages(side)
     names = []
+    copied: set[Path] = set()  # a test directory is copied once, not once per file
     for file in files:
         home = next((n for n, p in inside.items() if (source / file).is_relative_to(p)), None)
         if home is None:
@@ -2669,6 +2670,9 @@ def _lay_out(lab: _Lab, side: Side, label: str) -> tuple[Path, Path, list[str]]:
         first = next((i for i, p in enumerate(rel.parts) if re.match(r"tests?$|testsuite$", p)), None)
         part = Path(*rel.parts[: first + 1]) if first is not None and first < len(
             rel.parts) - 1 else rel
+        if target / part in copied:
+            continue
+        copied.add(target / part)
         if (inside[home] / part).is_dir():
             shutil.copytree(inside[home] / part, target / part, symlinks=True, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__"))

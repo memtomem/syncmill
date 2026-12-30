@@ -362,3 +362,20 @@ def test_a_forged_test_name_does_not_read_outside_the_sources(make_pair, tmp_pat
 
 def test_only_regular_files_are_read(tmp_path):
     assert check_scan._read(Path("/dev/zero")) == ""
+
+
+def test_a_test_directory_is_copied_once_however_many_files_it_has(make_pair, monkeypatch):
+    pair = make_pair(OLD, NEW)
+    inside = pair.old.source / "toy" / "tests"
+    inside.mkdir()
+    for number in range(5):
+        (inside / f"test_{number}.py").write_text("def test_x():\n    pass\n")
+    monkeypatch.setattr(check_scan, "_site_packages", lambda side: side.root / "site")
+    copies = []
+    copytree = check_scan.shutil.copytree
+    monkeypatch.setattr(check_scan.shutil, "copytree",
+                        lambda source, *a, **k: copies.append(Path(source)) or copytree(source, *a, **k))
+    _, tree, names = check_scan._lay_out(check_scan._Lab(pair, PlainSandbox(), "x"), pair.old, "t")
+    # Once with the whole source tree and once into the installed package.
+    assert copies.count(inside) == 2
+    assert sum((tree / name).is_file() for name in names) >= 5
