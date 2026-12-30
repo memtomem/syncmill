@@ -591,7 +591,9 @@ User ─▶ Supervisor ─┬─▶ (read) memory backend  → inject context in
   submodules (including clean/initialized ones), and sparse checkouts instead of silently running in an empty temp
   directory. Source branches, the staged contents of the source index, and the
   source object database are not changed while the snapshot is made; the source
-  check refreshes the index's file-stat cache the way `git status` does. A killed run's marked workspace is
+  check refreshes the index's file-stat cache the way `git status` does. Git LFS content
+  an agent writes is copied to the source's `.git/lfs/objects` when its patch is
+  captured. A killed run's marked workspace is
   reclaimed by the next normal run once its owner process is gone.
   Recovery-marked workspaces are preserved; PID reuse can delay dead-owner
   cleanup until the one-week safety backstop.

@@ -702,6 +702,22 @@ def test_a_refused_candidate_tool_is_reported_by_position_only(monkeypatch):
     assert "planted" not in res.output
 
 
+def test_a_validation_report_quotes_a_key_that_contains_a_dot(monkeypatch):
+    # Unquoted, both settings would read teams.a.capabilities.agents.
+    out = _team_list_error(
+        monkeypatch,
+        json.dumps(
+            {
+                "a.capabilities": {"agents": "x"},
+                "a": {"agents": ["codex"], "capabilities": {"agents": "x"}},
+            }
+        ),
+    )
+    lines = out.splitlines()
+    assert "teams.`a.capabilities`.agents" in lines
+    assert "teams.a.capabilities.agents" in lines
+
+
 def test_a_validation_report_escapes_a_validator_message():
     from pydantic import BaseModel, ValidationError, model_validator
 
@@ -744,6 +760,25 @@ def test_a_report_found_through_the_implicit_context_is_rendered():
 
     lines = _shown_error(_raised(convert)).split("\n")
     assert lines[:3] == ["invalid team profile:", "1 validation error for TeamConfig", "agents"]
+
+
+def test_team_save_keeps_the_report_of_an_invalid_file_on_its_lines(monkeypatch, tmp_path):
+    from syncmill.config import SyncmillConfig
+
+    toml = tmp_path / "syncmill.toml"
+    toml.write_text('[board]\nlease_timeout_seconds = "planted"\n', encoding="utf-8")
+    monkeypatch.setitem(SyncmillConfig.model_config, "toml_file", str(toml))
+    monkeypatch.setenv("SYNCMILL_BOARD__LEASE_TIMEOUT_SECONDS", "60")
+    res = CliRunner().invoke(cli, ["team", "save", "new", "-a", "codex"])
+    assert res.exit_code == 1, res.output
+    lines = res.output.splitlines()
+    assert "invalid standing alone" in lines[0]
+    assert lines[1:3] == [
+        "1 validation error for _FileOnly", "board.lease_timeout_seconds",
+    ]
+    assert lines[3].startswith("  Input should be a valid integer")
+    assert len(lines) == 4
+    assert "planted" not in res.output
 
 
 def test_a_report_without_its_error_behind_it_is_one_line():

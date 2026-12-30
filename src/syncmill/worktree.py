@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -188,6 +188,8 @@ class Worktree:
     #: an agent's turn uses it instead of the worktree's own ``.git`` file, which
     #: the agent can rewrite. In memory only; ``None`` on the legacy in-repo path.
     git_dir: Path | None = None
+    #: The user's repository this worktree was made for; ``None`` as above.
+    source_root: Path | None = None
 
 
 class WorkspaceError(RuntimeError):
@@ -320,10 +322,223 @@ def patch_adds_gitlink(patch: bytes) -> bool:
     return _ADDED_GITLINK.search(patch) is not None
 
 
+class LfsRuleAddedError(PatchCaptureError):
+    """The change puts a file under Git LFS that its base commit does not."""
+
+
+_LFS_POINTER = re.compile(
+    rb"version https://git-lfs\.github\.com/spec/v1\n(?:ext-[^\n]*\n)*"
+    rb"oid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n"
+)
+#: git-lfs itself never reads more than this to recognize a pointer.
+_LFS_POINTER_MAX_BYTES = 1024
+
+
+def _lfs_store(cwd: Path, env: dict[str, str]) -> Path:
+    """Where git-lfs keeps a repository's objects; follows ``lfs.storage``."""
+    proc = _run_git(
+        ["git", "lfs", "env"], cwd=str(cwd), env=env, capture_output=True, timeout=120.0
+    )
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            if line.startswith(b"LocalMediaDir="):
+                store = Path(os.fsdecode(line.partition(b"=")[2]))
+                if store.is_absolute():
+                    return store
+    raise command_error(
+        PatchCaptureError,
+        "could not find the Git LFS object store",
+        proc.stderr.decode(errors="replace"),
+    )
+
+
+def _lfs_filter_configured(workdir: Path, env: dict[str, str]) -> bool:
+    """Whether Git could have turned a file into a pointer. Without git-lfs set up,
+    a pointer in a change is only a file the agent moved or copied."""
+    proc = _run_git(
+        ["git", "config", "--get-regexp", r"^filter\.lfs\.(clean|process)$"],
+        cwd=str(workdir), env=env, capture_output=True, timeout=120.0,
+    )
+    if proc.returncode not in (0, 1):  # 1: no such setting
+        raise command_error(
+            PatchCaptureError,
+            "could not read the Git LFS filter setting",
+            proc.stderr.decode(errors="replace"),
+        )
+    return proc.returncode == 0
+
+
+def _lfs_object_intact(path: Path, oid: str, size: int) -> bool:
+    if not path.is_file() or path.stat().st_size != size:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == oid
+
+
+def _copy_lfs_object(source: Path, target: Path, oid: str, size: int) -> None:
+    """Copy one object, checked against its own id, and publish it whole."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".syncmill-", dir=target.parent)
+    try:
+        digest, copied = hashlib.sha256(), 0
+        with os.fdopen(fd, "wb") as out, source.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+                copied += len(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if digest.hexdigest() != oid or copied != size:
+            raise PatchCaptureError(f"Git LFS object {oid} is damaged")
+        shutil.copymode(source, name)  # mkstemp's 0600 is not git-lfs's mode
+        os.replace(name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):  # must not hide the first failure
+            os.unlink(name)
+        raise
+
+
+def _under_lfs(
+    paths: Iterable[bytes], cwd: Path, env: dict[str, str], *source: str
+) -> set[bytes]:
+    """The ``paths`` Git runs through the ``lfs`` filter in the checkout ``cwd``."""
+    proc = _run_git(
+        ["git", "check-attr", *source, "-z", "--stdin", "filter"], cwd=str(cwd), env=env,
+        input=b"".join(raw + b"\0" for raw in paths), capture_output=True, timeout=120.0,
+    )
+    if proc.returncode != 0:
+        raise command_error(
+            PatchCaptureError,
+            "could not read the Git attributes",
+            proc.stderr.decode(errors="replace"),
+        )
+    fields = proc.stdout.split(b"\0")
+    return {raw for raw, value in zip(fields[::3], fields[2::3]) if value == b"lfs"}
+
+
+def _refuse_visible_store(target: Path, source_root: Path, env: dict[str, str]) -> None:
+    """Refuse an ``lfs.storage`` Git would list as untracked files: writing there
+    changes the source's fingerprint, and ``apply`` would refuse the run."""
+    root = Path(os.path.realpath(source_root))
+    # Not through the object itself: a link there is replaced, not followed.
+    resolved = Path(os.path.realpath(target.parent)) / target.name
+    if not resolved.is_relative_to(root) or resolved.relative_to(root).parts[0] == ".git":
+        return
+    ignored = _run_git(
+        ["git", "check-ignore", "-q", "--", str(resolved)],
+        cwd=str(root), env=env, capture_output=True, timeout=120.0,
+    )
+    if ignored.returncode != 0:
+        raise PatchCaptureError(
+            f"your lfs.storage is inside the checkout and not ignored ({resolved}); "
+            "add it to .gitignore, then run again"
+        )
+
+
+def _keep_lfs_objects(
+    workdir: Path, base: str, env: dict[str, str], run: Callable[..., bytes],
+    source_root: Path,
+) -> None:
+    """Copy the Git LFS content of the staged change to ``source_root``'s store.
+
+    A patch holds only a pointer for such a file, and git-lfs stored the bytes in
+    the control clone, which is removed with the workspace (#335).
+    """
+    entries = run(*git_diff_argv(
+        "--cached", "--raw", "--no-renames", "--no-abbrev", "--diff-filter=d", "-z", base,
+    )).split(b"\0")
+    blobs = [
+        (raw, meta.split()[3])
+        for meta, raw in zip(entries[::2], entries[1::2])
+        if meta.split()[1] in (b"100644", b"100755")
+    ]
+    if not blobs or not _lfs_filter_configured(workdir, env):
+        return
+    sizes = run(
+        "git", "cat-file", "--batch-check=%(objectsize)",
+        stdin=b"".join(blob + b"\n" for _, blob in blobs),
+    ).split()
+    small = [
+        entry for entry, blob_size in zip(blobs, sizes, strict=True)
+        if int(blob_size) <= _LFS_POINTER_MAX_BYTES
+    ]
+    data = run(
+        "git", "cat-file", "--batch",
+        stdin=b"".join(blob + b"\n" for _, blob in small),
+    )
+    pointers: dict[bytes, tuple[str, int]] = {}
+    position = 0
+    for raw, _ in small:
+        start = data.index(b"\n", position) + 1
+        end = start + int(data[position:start].split()[2])
+        match = _LFS_POINTER.fullmatch(data, start, end)
+        if match:
+            pointers[raw] = (match[1].decode(), int(match[2]))
+        position = end + 1
+
+    # Pointer text in an ordinary file is only text. Read from the worktree, as
+    # `git add` did: an ignored .gitattributes converts files too.
+    paths = _under_lfs(pointers, workdir, env) if pointers else set()
+    if not paths:
+        return
+    here = _lfs_store(workdir, env)
+
+    def stored(store: Path, oid: str) -> Path:
+        return store / oid[:2] / oid[2:4] / oid
+
+    for raw in sorted(paths):
+        oid = pointers[raw][0]
+        if stored(here, oid).is_file():
+            continue
+        # Nothing to lose if the file was a pointer already, as in a checkout made
+        # without downloading. Otherwise the file holds the only copy.
+        with (workdir / os.fsdecode(raw)).open("rb") as stream:
+            own = _LFS_POINTER.fullmatch(stream.read(_LFS_POINTER_MAX_BYTES + 1))
+        if own is None or own[1].decode() != oid:
+            raise PatchCaptureError(
+                f"the Git LFS object of {os.fsdecode(raw)!r} is missing"
+            )
+        paths.remove(raw)
+    if not paths:
+        return
+    source_env = isolated_git_env()
+    # `git apply` does not use a .gitattributes from the patch it applies, and would
+    # leave the pointer text. The patch is applied to the source, and to clones of it
+    # (`continue`, `branch-from`, `--verify`), which lack its .git/info/attributes.
+    run("git", "read-tree", base)
+    ruled = _under_lfs(paths, source_root, source_env) & _under_lfs(
+        paths, workdir, env, "--cached"
+    )
+    other = sorted(os.fsdecode(raw) for raw in paths - ruled)
+    if other:
+        more = f" and {len(other) - 1} more" if len(other) > 1 else ""
+        raise LfsRuleAddedError(
+            f"{other[0]!r}{more} came under Git LFS in this change but not in your "
+            "repository, and applying the patch would leave a pointer instead of the "
+            "file; commit the .gitattributes rule first, and check that "
+            ".git/info/attributes does not change it, then run again"
+        )
+    there = _lfs_store(source_root, source_env)
+    for oid, size in sorted({pointers[raw] for raw in paths}):
+        target = stored(there, oid)
+        if not _lfs_object_intact(target, oid, size):
+            _refuse_visible_store(target, source_root, source_env)
+            _copy_lfs_object(stored(here, oid), target, oid, size)
+
+
 def capture_changes(
-    workdir: Path, base_commit: str | None = None, *, git_dir: Path | None
+    workdir: Path,
+    base_commit: str | None = None,
+    *,
+    git_dir: Path | None,
+    lfs_root: Path | None = None,
 ) -> CapturedChanges:
-    """Capture a binary patch with a private index; never alter the live index."""
+    """Capture a binary patch with a private index; never alter the live index.
+
+    ``lfs_root`` is the source repository when the patch may outlive the workspace:
+    the Git LFS objects it points at are copied to that repository's LFS store. A
+    caller that only compares the patch omits it, and nothing is written.
+    """
     require_supported_platform()
     base = base_commit or "HEAD"
     try:
@@ -332,9 +547,9 @@ def capture_changes(
                 workdir, git_dir, {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             )
 
-            def run(*argv: str) -> bytes:
+            def run(*argv: str, stdin: bytes | None = None) -> bytes:
                 proc = _run_git(
-                    list(argv), cwd=str(workdir), env=env,
+                    list(argv), cwd=str(workdir), env=env, input=stdin,
                     capture_output=True, timeout=120.0,
                 )
                 if proc.returncode != 0:
@@ -354,6 +569,8 @@ def capture_changes(
             files = tuple(sorted(os.fsdecode(name) for name in names.split(b"\0") if name))
             if files and not patch:
                 raise PatchCaptureError("changed files produced no applyable patch")
+            if lfs_root is not None:
+                _keep_lfs_objects(workdir, base, env, run, lfs_root)
             return CapturedChanges(files, patch)
     except PatchCaptureError:
         raise
@@ -1173,7 +1390,10 @@ class WorktreePool:
             path = self._snapshot.run_root / "worktrees" / f"{agent_id}-{tag}"
             worktree = _checkout_from_patch(
                 self._snapshot.control_repo,
-                Worktree(path, branch, agent_id, True, base_commit=self._snapshot.commit),
+                Worktree(
+                    path, branch, agent_id, True, base_commit=self._snapshot.commit,
+                    source_root=self._snapshot.source_root,
+                ),
                 self._seed_patch,
             )
         self._worktrees.append(worktree)

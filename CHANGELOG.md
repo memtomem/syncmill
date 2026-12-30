@@ -180,12 +180,26 @@ All notable changes to SyncMill are documented here.
 
 ### Fixed
 
+- The TUI and the dashboard no longer show the value of a setting that is refused
+  when they reload the configuration (#352) or save a team profile (#359). The
+  value could be a password or a token. The notification now names the setting
+  and the reason, as the command line does. A few settings still quote the value
+  in the reason itself.
 - A nested Git repository an agent creates is no longer lost (#336). A patch
   holds only its commit id, so the run ended `Completed` and `syncmill apply`
   left an empty directory. `run` and the final node of `workflow run` now fail,
   keep the workspace and name its path. An isolated session's checkpoint,
   `room round --lineage branch-from`, `continue` and every apply refuse such a
   result, and leave your checkout and the nested files as they were.
+- Git LFS content an agent writes is no longer lost (#335). A patch holds only a
+  pointer to it, and the content was deleted with the workspace, so `syncmill
+  apply` failed and could leave the file empty. The content is now copied to
+  your repository's own LFS store (`.git/lfs/objects`) when the patch is
+  captured, before you apply anything; no file, branch or index entry changes.
+  Running `git lfs prune` before `syncmill apply` deletes it. A change that
+  also adds the LFS rule for its own file now fails and keeps the workspace,
+  because `git apply` would leave the pointer text in place of the file. In a
+  Room only that member's attempt fails.
 - `syncmill apply` no longer treats the source as untouched when `git apply`
   fails partway, for example on a Git LFS file whose content is missing or on a
   full disk (#335). It now checks the source: if it changed, the run needs
@@ -196,9 +210,8 @@ All notable changes to SyncMill are documented here.
   (memtomem/toolgraph#332). SyncMill's own request schema never allowed one.
   With `control_plan_enabled = true`, Toolgraph refuses the whole control plan
   for one such key, so in strict mode with `unavailable_policy = "warn"` the run
-  started without a verdict on any tool. On the command line, the error gives the
-  positions of the refused entries, not their values; the TUI and the dashboard
-  still show the value when a reload fails (#352).
+  started without a verdict on any tool. The error gives the positions of the
+  refused entries, not their values.
 
   **Upgrading:** a configuration that holds such a key no longer loads, in any
   mode, also with `enabled = false`. Every such key has to change or leave the

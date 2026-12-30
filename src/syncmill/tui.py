@@ -109,6 +109,7 @@ from syncmill.strategies import available_strategies
 from syncmill.teamfile import (
     TeamFileError,
     build_team,
+    config_reload_error,
     config_write_lock,
     load_config_at,
     parse_capability_specs,
@@ -3977,7 +3978,7 @@ class SyncmillTuiApp(App[None]):
         except (ValidationError, OSError, ValueError) as exc:
             # ValueError covers tomllib.TOMLDecodeError: a mid-edit malformed
             # toml must keep the cached view + toast, never kill the TUI.
-            self.notify(f"config reload failed: {exc}", severity="error")
+            self.notify(config_reload_error(exc), severity="error")
             return False
         self._config = config
         self._rebind_jobs()
@@ -3988,7 +3989,7 @@ class SyncmillTuiApp(App[None]):
         try:
             config = load_config_at(self._toml_path)
         except (ValidationError, OSError, ValueError) as exc:
-            self.notify(f"config reload failed: {exc}", severity="error")
+            self.notify(config_reload_error(exc), severity="error")
             return
         if self._board is not None:
             self._board.close()

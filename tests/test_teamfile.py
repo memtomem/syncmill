@@ -281,6 +281,16 @@ def test_build_team_invalid(kw):
         build_team(**kw)
 
 
+def test_build_team_error_does_not_show_the_refused_value():
+    with pytest.raises(TeamFileError) as caught:
+        build_team(agents=["codex"], strategy=["planted"])
+    lines = str(caught.value).split("\n")
+    assert lines[:3] == [
+        "invalid team profile:", "1 validation error for TeamConfig", "strategy",
+    ]
+    assert "planted" not in str(caught.value)
+
+
 def test_validate_team_save_ok():
     config = SyncmillConfig(teams={"a": _team(goals=["auth"])})
     validate_team_save(config, "b", _team(goals=["other"]))
@@ -342,8 +352,9 @@ def test_validate_team_save_rejects_non_table_file_team(tmp_path):
     p = tmp_path / "syncmill.toml"
     p.write_text('[teams]\nweird = "not a table"\n')
     resolved = SyncmillConfig(teams={"weird": _team()})  # env stand-in
-    with pytest.raises(TeamFileError, match="not a table"):
+    with pytest.raises(TeamFileError, match=r"\nteams\.weird\n  Input should be") as caught:
         validate_team_save(resolved, "b", _team(), path=p)
+    assert "not a table" not in str(caught.value)
 
 
 def test_validate_team_save_ok_with_valid_other_file_team(tmp_path):

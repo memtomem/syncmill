@@ -99,6 +99,7 @@ def _store_stopped_diff(
         attempt.worktree.path,
         attempt.worktree.base_commit,
         git_dir=attempt.worktree.git_dir,
+        lfs_root=attempt.worktree.source_root,
     )
     patch = changes.patch.encode("utf-8", errors="surrogateescape")
     if not patch or patch == seed_patch:

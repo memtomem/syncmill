@@ -241,7 +241,7 @@ def test_isolated_checkpoint_never_runs_programs_from_a_planted_gitdir(
     marker = tmp_path / "marker"
     _plant(worktree.path, scripts, marker)
 
-    files, patch = _strict_checkpoint_patch(worktree.path, base, control)
+    files, patch = _strict_checkpoint_patch(worktree.path, base, control, git_repo)
 
     assert _fired(marker) == []
     assert "work.txt" in files and "+agent work" in patch

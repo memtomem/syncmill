@@ -578,7 +578,7 @@ def pool(monkeypatch):
     monkeypatch.setattr(S, "WorktreePool", lambda repo_root, task_id: fake)
     monkeypatch.setattr(
         "syncmill.strategies.base.capture_changes",
-        lambda p, base=None, *, git_dir=None: CapturedChanges(("changed.py",), ""),
+        lambda p, base=None, *, git_dir=None, lfs_root=None: CapturedChanges(("changed.py",), ""),
     )
     return fake
 

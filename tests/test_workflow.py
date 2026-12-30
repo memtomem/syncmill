@@ -3166,7 +3166,7 @@ def test_a_failed_patch_capture_keeps_the_node_workspace(
     """
     from syncmill.worktree import PatchCaptureError
 
-    def boom(path, base=None, *, git_dir):
+    def boom(path, base=None, *, git_dir, lfs_root=None):
         raise PatchCaptureError("patch capture failed: simulated git failure")
 
     monkeypatch.setattr("syncmill.strategies.base.capture_changes", boom)
@@ -3186,21 +3186,21 @@ def test_a_failed_patch_capture_keeps_the_node_workspace(
 
 
 def _node_capture_raises(monkeypatch, config):
-    def boom(path, base=None, *, git_dir):
+    def boom(path, base=None, *, git_dir, lfs_root=None):
         raise worktree_module.PatchCaptureError("git said: " + "x" * 2000)
 
     monkeypatch.setattr("syncmill.strategies.base.capture_changes", boom)
 
 
 def _final_node_has_files_but_no_patch(monkeypatch, config):
-    def collect(result, worktree):
+    def collect(result, worktree, *, keep_lfs):
         result.files_changed, result.patch = ["implemented.txt"], None
 
     monkeypatch.setattr("syncmill.workflow._collect_files_changed", collect)
 
 
 def _too_many_files(monkeypatch, config):
-    def collect(result, worktree):
+    def collect(result, worktree, *, keep_lfs):
         result.files_changed, result.patch = ["a", "b"], "diff"
 
     monkeypatch.setattr("syncmill.workflow._collect_files_changed", collect)

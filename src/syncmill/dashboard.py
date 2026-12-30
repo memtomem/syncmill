@@ -66,6 +66,7 @@ from syncmill.strategies import available_strategies
 from syncmill.teamfile import (
     TeamFileError,
     build_team,
+    config_reload_error,
     config_write_lock,
     load_config_at,
     parse_capability_specs,
@@ -828,7 +829,7 @@ class DashboardApp(App[None]):
         except (ValidationError, OSError, ValueError) as exc:
             # ValueError covers tomllib.TOMLDecodeError: a mid-edit malformed
             # toml must keep the cached view + toast, never kill the app.
-            self.last_team_error = f"config reload failed: {exc}"
+            self.last_team_error = config_reload_error(exc)
             self.notify(self.last_team_error, severity="error")
         if isinstance(self.screen, TeamScreen):
             self.screen.refresh_teams()

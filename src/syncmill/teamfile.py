@@ -297,7 +297,7 @@ def build_team(
             capabilities={k: list(v) for k, v in (capabilities or {}).items()},
         )
     except ValidationError as exc:
-        raise TeamFileError(f"invalid team profile:\n{exc}")
+        raise TeamFileError("\n".join(["invalid team profile:", *validation_lines(exc)]))
 
 
 def validate_team_save(
@@ -376,10 +376,11 @@ def _validate_file_standalone(path: Path, name: str, team: TeamConfig) -> None:
     try:
         file_cfg = _FileOnly()
     except ValidationError as exc:
-        raise TeamFileError(
+        head = (
             f"{path} has a team profile that is invalid standing alone (an "
-            f"environment override currently masks it):\n{exc}"
+            f"environment override currently masks it):"
         )
+        raise TeamFileError("\n".join([head, *validation_lines(exc)]))
     try:
         check_team_goals({**file_cfg.teams, name: team})
     except ValueError as exc:
@@ -587,6 +588,33 @@ def load_config_at(path: Path) -> SyncmillConfig:
         model_config = {**SyncmillConfig.model_config, "toml_file": str(path)}
 
     return _ConfigAt()
+
+
+def validation_lines(error: ValidationError) -> list[str]:
+    """A pydantic report, rebuilt line by line. Its own text keeps an LF from a
+    dict key (in the location) or from a validator's message as is, and it adds
+    the refused value, which can be a secret."""
+    count = error.error_count()
+    plural = "" if count == 1 else "s"
+    lines = [f"{count} validation error{plural} for {printable_name(error.title)}"]
+    for item in error.errors(include_url=False):
+        # As pydantic does: backticks keep a dot in a key apart from the joins.
+        location = ".".join(
+            f"`{part}`" if "." in str(part) else str(part) for part in item["loc"]
+        )
+        if location:
+            lines.append(printable_name(location))
+        lines.append("  " + printable_name(f"{item['msg']} [type={item['type']}]"))
+    return lines
+
+
+def config_reload_error(exc: Exception) -> str:
+    """What the TUI and the dashboard show when :func:`load_config_at` fails.
+    A pydantic report goes on the lines below the head, without the refused
+    value; anything else stays behind the head."""
+    if isinstance(exc, ValidationError):
+        return "\n".join(["config reload failed:", *validation_lines(exc)])
+    return f"config reload failed: {exc}"
 
 
 def parse_capability_specs(specs: Sequence[str]) -> dict[str, list[str]]:
