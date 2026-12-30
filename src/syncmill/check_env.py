@@ -60,6 +60,7 @@ _MAX_TREE_FILES = 100_000
 _MAX_DOWNLOAD = 500 * 2**20
 _MAX_ANNOUNCEMENT = 40_000
 _MAX_TOOLS = 80  # packages the old tests may add to an environment
+_MAX_OPTIONAL = 60  # packages in the directory of optional ones
 _MAX_DIFF_FILE = 2 * 2**20
 
 _NAME_RE = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[([\w.,\s-]+)\])?")
@@ -793,6 +794,33 @@ def requirements_of_tests(source: Path, requires: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(_plain(found)))
 
 
+# Extras that serve the project's developers, not its users.
+_NOT_FOR_USERS = re.compile(
+    r"all|full|complete|(.*[-_.])?(tests?|testing|dev|develop|development|docs?|documentation|"
+    r"lint|linting|typing|types|mypy|style|build|release|ci|coverage|benchmarks?|examples?)"
+)
+# Gigabytes, or of no use without special hardware.
+_TOO_HEAVY = re.compile(
+    r"torch.*|tensorflow.*|jax.*|nvidia.*|cu(py|da).*|vllm|triton|paddle.*|mxnet|xformers|"
+    r"bitsandbytes|deepspeed|pyspark|apache-airflow.*|ray|opencv.*|pyqt.*|pyside.*|vtk"
+)
+
+
+def requirements_of_extras(source: Path, requires: Sequence[str]) -> list[str]:
+    """What the package can use when a user has it: its optional dependencies."""
+    names = {_normal(match[2]) for line in requires for match in _EXTRA_RE.finditer(line)}
+    declared = _table(_toml(source / "pyproject.toml"), "project", "optional-dependencies")
+    wanted = {name for name in names if not _NOT_FOR_USERS.fullmatch(name)}
+    found = _only_extras(requires, wanted)
+    for name, lines in declared.items():
+        if not _NOT_FOR_USERS.fullmatch(_normal(name)):
+            found += [line for line in _items(lines) if isinstance(line, str)]
+    return [
+        line for line in dict.fromkeys(_plain(found))
+        if not _TOO_HEAVY.fullmatch(_normal(re.match(r"[\w.-]+", line)[0]))
+    ]
+
+
 def _python_tests(source: Path) -> Iterator[Path]:
     for path in sorted(source.rglob("*.py")):
         if path.is_file() and kind_of(path.relative_to(source).as_posix()) == "test":
@@ -1151,7 +1179,7 @@ def _added(diff: str) -> str:
 def _open_root(root: Path) -> Path:
     """An absolute check directory without remains of an earlier attempt."""
     root = Path(os.path.realpath(root))
-    parts = [root / name for name in (*_SIDES, "tools", ".work")]
+    parts = [root / name for name in (*_SIDES, "tools", "optional", ".work")]
     if not (root / _MARKER).is_file() and root.exists() and any(root.iterdir()):
         raise CheckError(f"{root} already holds other files; choose an empty directory.")
     try:
@@ -1245,6 +1273,74 @@ def _install_tools(
             return
         install(plain)
     _compile(sandbox, Path(resolver.python), tools)
+
+
+def optional_path(pair: Pair) -> Path:
+    """Directory with the package's optional dependencies and a type checker.
+
+    Apart from both environments, because a package may act differently when an
+    optional dependency is there; a script asks for it (``check_replay``)."""
+    return pair.root / "optional"
+
+
+def optional_packages(pair: Pair) -> tuple[str, ...]:
+    """Names of what is in ``optional_path``."""
+    folder = optional_path(pair)
+    if not folder.is_dir():
+        return ()
+    return tuple(sorted(
+        path.name.removesuffix(".dist-info").rpartition("-")[0].replace("_", "-").lower()
+        for path in folder.glob("*.dist-info")
+    ))
+
+
+def _install_optional(
+    resolver: _Resolver, wanted: Sequence[str], locks: Sequence[str], name: str,
+    sandbox: Sandbox, notes: _Notes,
+) -> None:
+    """A convenience for the hunters: whatever goes wrong here is a note."""
+    present = {_normal(name), *(item for lock in locks for item in _pins(lock))}
+    resolver = replace(resolver, supply=None)
+    prefer = _without(locks[1], {_normal(name)})
+    wanted = [
+        item for item in wanted if _normal(re.match(r"[\w.-]+", item)[0]) not in present
+    ][:40]
+
+    def lock(number_item: tuple[int, str]) -> dict[str, str] | None:
+        try:
+            pins = _pins(resolver.lock([number_item[1]], f"optional-{number_item[0]}", prefer))
+        except CheckError:
+            return None
+        return {item: pin for item, pin in pins.items() if item not in present}
+
+    with worker_pool(8) as pool:
+        found = list(pool.map(lock, enumerate(["mypy", *wanted])))
+    # The cheapest first, so that one big one does not cost the others.
+    chosen: list[str] = []
+    size: set[str] = set()
+    left_out = []
+    order = sorted(range(1, len(found)), key=lambda i: len(found[i] or ()))
+    for index in [0, *order]:
+        pins = found[index]
+        item = ["mypy", *wanted][index]
+        if pins is None or len(size | set(pins)) > _MAX_OPTIONAL:
+            left_out.append(item)
+            continue
+        size |= set(pins)
+        chosen.append(item)
+    if left_out:
+        notes.add(f"Optional packages that were not installed: {', '.join(left_out[:12])}.")
+    target = resolver.root / "optional"
+    for items in (chosen, ["mypy"]):
+        try:
+            whole = _without(resolver.lock(items, "optional", prefer), present)
+            resolver.install_into(whole, target)
+        except CheckError as exc:
+            notes.add(f"The optional packages could not be installed together ({exc}).")
+            shutil.rmtree(target, ignore_errors=True)
+            continue
+        _compile(sandbox, Path(resolver.python), target)
+        return
 
 
 def _compile(sandbox: Sandbox, python: Path, tree: Path) -> None:
@@ -1466,7 +1562,10 @@ def prepare_packages(
             f"Add one with: uv python install 3.{max(m for m in minors if m < 15 or m == min(minors))}"
         )
     tests = requirements_of_tests(root / "old" / "src", releases[0].requires)
-    pythons = _install_all(resolver, locks, tests, match[1], sandbox, notes)
+    pythons = _install_all(
+        resolver, locks, tests, match[1], sandbox, notes,
+        optional=requirements_of_extras(root / "new" / "src", releases[1].requires),
+    )
     modules = list(dict.fromkeys(
         item for python in reversed(pythons) for item in _installed_modules(python, match[1])
     ))
@@ -1517,6 +1616,7 @@ def _built_target(
 def _install_all(
     resolver: _Resolver, locks: Sequence[str], tests: list[str], name: str,
     sandbox: Sandbox, notes: _Notes, prepared: Callable[[int, Path], None] | None = None,
+    optional: Sequence[str] = (),
 ) -> list[Path]:
     root = resolver.root
 
@@ -1529,10 +1629,12 @@ def _install_all(
         _same_interpreter(python, link)
         return python
 
-    with worker_pool(3) as pool:
+    with worker_pool(4) as pool:
         tools = pool.submit(_install_tools, resolver, tests, locks, name, sandbox, notes)
+        more = pool.submit(_install_optional, resolver, optional, locks, name, sandbox, notes)
         pythons = list(pool.map(side, range(2)))
         tools.result()
+        more.result()
     return pythons
 
 
@@ -1761,7 +1863,10 @@ def prepare_change(
     ]
     _compare_locks(locks, name, notes)
     tests = requirements_of_tests(sources[0], listed)
-    pythons = _install_all(resolver, locks, tests, name, sandbox, notes, prepared)
+    pythons = _install_all(
+        resolver, locks, tests, name, sandbox, notes, prepared,
+        optional=requirements_of_extras(sources[1], [] if failed else found[1][1]),
+    )
     if failed:
         modules = [item for source in sources for item in _source_modules(source)[1]]
     else:

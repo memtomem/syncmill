@@ -101,6 +101,12 @@ def outcome_of(done: SandboxResult) -> Outcome:
     )
 
 
+#: A script that starts with this line runs with the package's optional
+#: dependencies and mypy importable. Without it they are absent, as they are
+#: for a user who installed only the package.
+OPTIONAL_MARK = b"# with: optional packages\n"
+
+
 def _place(pair: Pair, code: str) -> Path:
     """The probe as a file, always at the same path for the same code, so that a
     path in its output is equal on both sides and in every run."""
@@ -120,9 +126,13 @@ def _execute(
     pair: Pair, side: SideName, path: Path, sandbox: Sandbox, seed: int, timeout: int
 ) -> SandboxResult:
     here = pair.side(side)
+    read, env = [here.root, path.parent], {"PYTHONHASHSEED": str(seed)}
+    optional = pair.root / "optional"
+    if optional.is_dir() and path.read_bytes().startswith(OPTIONAL_MARK):
+        read.append(optional)
+        env["PYTHONPATH"] = str(optional)
     return sandbox.run(
-        [str(here.python), str(path)], read=[here.root, path.parent],
-        env={"PYTHONHASHSEED": str(seed)}, timeout=timeout,
+        [str(here.python), str(path)], read=read, env=env, timeout=timeout,
     )
 
 

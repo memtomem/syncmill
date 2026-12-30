@@ -152,7 +152,8 @@ def tools(replay=run_both, *scanners):
     return check.Tools(None, scanners or (("names", surface),), replay)
 
 
-def options(*agents, mode="agents", keep=True, **config):
+def options(*agents, mode="agents", keep=True, second_look=False, **config):
+    config["second_look"] = second_look  # an extra call; it has its own tests
     return check.Options(CheckConfig(**config), mode, tuple(agents), keep)
 
 
@@ -379,6 +380,38 @@ def test_answers_written_by_hand_in_three_rounds(pair):
     report = check.finish(root, by_hand, counted)
     assert report.answer == "breaks" and report.breaks[0].verdict.by == "hand"
     assert replays == []  # nothing changed, so nothing is run again
+
+
+def test_the_second_look_gets_what_the_first_found_and_goes_to_another_agent(pair):
+    first, other = Hunter("claude", FOUND[:1]), Hunter("codex", FOUND[1:2], VERDICTS)
+    report = check.start(
+        pair, options(first, other, second_look=True, max_tasks=1), tools()
+    )
+    [prompt] = other.hunts
+    assert "A second look" in prompt and FOUND[0]["title"] in prompt
+    assert "the C twin" in prompt  # what the first hunter did not reach
+    assert len(first.hunts) == 1
+    shown = {
+        title for f in (*report.breaks, *report.minor, *report.unclear, *report.intended)
+        for title in (f.observation.probe.title, *f.also)
+    }
+    assert {FOUND[0]["title"], FOUND[1]["title"]} <= shown
+
+
+def test_the_second_look_waits_for_the_first_answers(pair):
+    by_hand = options(mode="manual", second_look=True)
+    assert check.start(pair, by_hand, tools()) is None
+    root = pair.root
+    check.finish(root, by_hand, tools())
+    assert not (root / "tasks" / "again.md").exists()
+    for prompt in list((root / "tasks").glob("0*.md")):
+        (root / "answers" / f"{prompt.stem}.json").write_text('{"probes": []}')
+    report = check.finish(root, by_hand, tools())
+    assert (root / "tasks" / "again.md").is_file()
+    assert report.answer == "incomplete"
+    (root / "answers" / "again.json").write_text(json.dumps({"probes": FOUND[:1]}))
+    report = check.finish(root, by_hand, tools())
+    assert FOUND[0]["title"] in titles(report.unclear)
 
 
 def test_an_answer_to_a_prompt_with_carriage_returns_is_kept(tmp_path):

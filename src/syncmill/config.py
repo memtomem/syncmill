@@ -194,6 +194,8 @@ class CheckConfig(BaseModel):
     root: str = Field(default="~/.syncmill/checks", min_length=1)
     max_tasks: int = Field(default=8, ge=1, le=32)
     max_parallel: int = Field(default=4, ge=1, le=16)
+    # One more hunting call once the others are done, for what they missed.
+    second_look: bool = True
     hunt_timeout_seconds: int = Field(default=20 * 60, ge=30, le=4 * 60 * 60)
     judge_timeout_seconds: int = Field(default=10 * 60, ge=30, le=4 * 60 * 60)
     # None: an agent other than the one that found the difference, in priority

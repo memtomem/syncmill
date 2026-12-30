@@ -82,7 +82,9 @@ EXIT_CODES = {"no_break_found": 0, "breaks": 1, "incomplete": 2}
 
 _DECIDE = "decide"  # the task that asks what would hold the release
 _MAX_DECIDED = 20  # differences weighed in it; one prompt has room for no more
-_HEAVY = ("old", "new", "tools", "work", "judge", "replay", "scan", ".work", "run")
+_HEAVY = (
+    "old", "new", "tools", "optional", "work", "judge", "replay", "scan", ".work", "run",
+)
 _OUTPUT_SHOWN_CHARS = 4000
 _COPY_FILE_MAX_BYTES = 5 * 1024 * 1024
 #: Files that coding agents obey when they find them in a tree. The compared
@@ -509,6 +511,37 @@ def _hunt(root: Path, tasks: Sequence[dict], options: Options, work: _Work) -> N
     _ask(root, questions, usable, options.config.hunt_timeout_seconds, options, work)
 
 
+def _look_again(
+    pair: Pair, tasks: Sequence[dict], options: Options, work: _Work
+) -> list[dict]:
+    """``tasks`` with the second look, which needs the first answers and is
+    therefore written once they are all there."""
+    root = pair.root
+    path = root / "tasks" / f"{check_hunt.SECOND_LOOK}.md"
+    entry = {"id": check_hunt.SECOND_LOOK, "title": "Second look", "paths": []}
+    if not path.is_file():
+        answers = [_read_answer(root, task["id"]) for task in tasks]
+        if not all(check_hunt.is_hunt_answer(output) for _, output in answers):
+            return list(tasks)
+        found, covered, missed = [], [], []
+        for who, output in answers:
+            found += check_hunt.parse_probes(output, who)
+            seen, unseen = check_hunt.parse_coverage(output)
+            covered += seen
+            missed += unseen
+        task = check_hunt.second_look(pair, found, covered, missed)
+        if task is None:
+            return list(tasks)
+        _write(root / check_hunt.WORK_DIR / task.id / "part.diff", task.diff)
+        _save_prompt(root, task.id, task.prompt)
+    if options.agents:
+        # Best someone who did not write the first answers.
+        wrote = Counter(_read_answer(root, task["id"])[0] for task in tasks)
+        agents = tuple(sorted(options.agents, key=lambda a: wrote[a.agent_id]))
+        _hunt(root, [entry], replace(options, agents=agents), work)
+    return [*tasks, entry]
+
+
 def _collect(root: Path, tasks: Sequence[dict], work: _Work) -> list[Probe]:
     """The probes in the answers. A task without a whole answer is a gap, even
     when the scripts that did arrive are used."""
@@ -901,6 +934,8 @@ def _advance(
         return None
     if tasks and options.agents:
         _hunt(root, tasks, options, work)
+    if tasks and options.config.second_look:
+        tasks = _look_again(pair, tasks, options, work)
     report = _conclude(pair, tasks, scanned, tools, options, work)
     _write_report(root, report)
     if report.answer != "incomplete" and not options.keep:

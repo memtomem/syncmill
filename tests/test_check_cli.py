@@ -185,8 +185,11 @@ def test_tasks_only_then_finish(world):
     [root] = world["dirs"]()
     assert f"syncmill check finish {root}" in result.stdout
     assert not world["agents"][0].calls
-    for prompt in (root / "tasks").glob("*.md"):
+    for prompt in list((root / "tasks").glob("*.md")):
         (root / "answers" / f"{prompt.stem}.json").write_text(json.dumps({"probes": FOUND}))
+    again = invoke("finish", root)
+    assert again.exit_code == 2 and "Second look" in again.stdout
+    (root / "answers" / "again.json").write_text('{"probes": []}')
 
     open_end = invoke("finish", root)
     assert open_end.exit_code == 2 and not world["agents"][0].calls

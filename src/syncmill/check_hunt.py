@@ -35,7 +35,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from syncmill.agents import scrub_prompt_text
+from syncmill.check_env import optional_packages
 from syncmill.check_model import Finding, Observation, Outcome, Pair, Probe, Verdict
+from syncmill.check_replay import OPTIONAL_MARK
 
 #: Directory under the check directory that hunters work in: ``old/`` and
 #: ``new/`` (sources to read), ``change.diff``, and one scratch directory per
@@ -45,6 +47,8 @@ WORK_DIR = "work"
 #: Where judges work. ``check`` puts every script there that a prompt shows, as
 #: a prompt has no room for a long one.
 JUDGE_DIR = "judge"
+#: Id of the task that looks for what the other hunters missed.
+SECOND_LOOK = "again"
 
 #: One argv element holds the whole prompt; Linux stops at 128 KiB
 #: (``strategies.base._PROMPT_MAX_BYTES`` leaves the same headroom).
@@ -128,7 +132,7 @@ your own.
 If you cannot run commands here, read the code and send your scripts unrun: every \
 script you send is run again on both versions, and only what reproduces counts. \
 Say in `claim` that it was not run.
-Judge from these files and from what you run. Do not use the web, and do not use \
+{optional}Judge from these files and from what you run. Do not use the web, and do not use \
 what you remember about later releases. Do not start other agents.
 
 ## Your part
@@ -221,6 +225,26 @@ The whole change, line by line. Go through all of it, however small a hunk looks
 a two-line edit is where nobody looks twice. Follow the callers of each changed \
 function out to something a user can call, then take the user's point of view as \
 described below."""
+
+_FOCUS_AGAIN = """\
+A second look at the whole change. Others went through it before you. Below is what \
+they found, what they say they covered and what they did not reach. Do not send their \
+findings again, in other words either. You are here for what they missed, so do not \
+trust "covered": it means someone looked, not that nothing is there.
+1. Start with what they did not reach. Where the reason was a package that was not \
+installed, see whether it is among the optional packages. Where it was a service or a \
+network, put a small stand-in into the script (a local object with the same methods) \
+and drive the changed code up to what it sends or how it reads the answer.
+2. Go through the changed functions no finding mentions, each one, and read the hunk \
+as if it had to contain a mistake: a condition turned round, a default that is now \
+None or missing, a value that is written in a new form and read by someone else, a \
+name moved without the old one kept, a state kept from the first call to the second.
+3. Then the kinds of harm that nobody sees by calling a function once: an object that \
+is never freed (weakref and gc.collect() show it), a second instance, a second call, \
+a copy or a restart; files, caches and settings written by OLD and read by NEW; \
+settings left out, empty or None; limits a protocol or format allows; the text a tool \
+generates, run or parsed again; for typed packages what a type checker says about \
+ordinary calls."""
 
 JUDGE_PROMPT = """\
 {name} went from OLD ({old}) to NEW ({new}). Below are scripts that were run on \
@@ -602,6 +626,47 @@ def _known(scan_results: Sequence[Observation | Probe]) -> str:
     )
 
 
+def _optional_text(pair: Pair) -> str:
+    names = optional_packages(pair)
+    if not names:
+        return ""
+    listed = _one_line(", ".join(names), 900)
+    return (
+        "Packages that this one uses only when they are there are not installed by default. "
+        f"A script whose first line is exactly `{OPTIONAL_MARK.decode().strip()}` can import "
+        f"them: {listed}. Use the line only when the script needs one of them. With it a "
+        "script can also ask the type checker: `from mypy import api; "
+        "print(api.run(['--cache-dir=/dev/null', '-c', CODE])[0])`.\n"
+    )
+
+
+def second_look(
+    pair: Pair, found: Sequence[Probe], covered: Sequence[str], missed: Sequence[str]
+) -> HuntTask | None:
+    """One more prompt over the whole change, for what the first hunters left."""
+    hunks = [h for h in _read_diff(pair) if not h.generated]
+    if not hunks:
+        return None
+
+    def listed(title: str, lines: Sequence[str], limit: int) -> str:
+        lines = list(dict.fromkeys(lines))
+        shown = [f"- {line}" for line in lines[:limit]]
+        if len(lines) > limit:
+            shown.append(f"- and {len(lines) - limit} more")
+        return f"## {title}\n" + _fenced("\n".join(shown) or "nothing")
+
+    known = "\n\n".join([
+        listed("What was found", [_one_line(p.title, 160) for p in found], 80),
+        listed("What they did not reach", missed, 30),
+        listed("What they say they covered", covered, 30),
+    ])
+    task_id = SECOND_LOOK
+    prompt, shortened = _hunt_prompt(pair, task_id, _FOCUS_AGAIN, hunks, known, "")
+    return HuntTask(
+        task_id, "Second look", prompt, _diff_text(hunks), _paths(hunks), shortened
+    )
+
+
 def _hunt_prompt(
     pair: Pair, task_id: str, focus: str, hunks: Sequence[_Hunk], known: str, extra: str
 ) -> tuple[str, bool]:
@@ -630,6 +695,7 @@ def _hunt_prompt(
             run=shlex.quote(str(pair.root / "run")),
             task=task_id,
             data_rule=_DATA_RULE,
+            optional=_optional_text(pair),
             focus=focus,
             max_probes=15,
             material="\n\n".join(part for part in material if part) + "\n",

@@ -754,6 +754,14 @@ def test_where_authors_announce_changes(path, rank):
     assert check_env._news_rank(path) == rank
 
 
+def test_optional_dependencies_are_those_for_users(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.optional-dependencies]\ns3 = ["boto3"]\ntest = ["pytest"]\ngpu = ["torch>=2"]\n'
+    )
+    requires = ['fastapi; extra == "router"', 'sphinx; extra == "docs"', "six"]
+    assert check_env.requirements_of_extras(tmp_path, requires) == ["fastapi", "boto3"]
+
+
 def test_a_folder_named_like_a_test_file_is_not_read(tmp_path):
     folder = tmp_path / "tests" / "snapshots" / "latex_test.py"
     folder.mkdir(parents=True)

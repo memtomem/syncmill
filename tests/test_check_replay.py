@@ -308,3 +308,17 @@ def test_the_run_helper_shows_control_characters_instead_of_sending_them(monkeyp
     check_replay.run_command(str(tmp_path), ["old", str(script)])
     out, err = capsys.readouterr()
     assert "\x1b" not in out + err and "ok" in out
+
+
+def test_only_a_script_that_asks_gets_the_optional_packages(pair):
+    (pair.root / "optional").mkdir()
+    seen = []
+
+    class Box:
+        def run(self, cmd, *, read, env, timeout):
+            seen.append((pair.root / "optional" in read, "PYTHONPATH" in env))
+            return SandboxResult(0, "", "")
+
+    check_replay.run_probe(pair, "old", "import boto3\n", Box())
+    check_replay.run_probe(pair, "old", "# with: optional packages\nimport boto3\n", Box())
+    assert seen == [(False, False), (True, True)]
