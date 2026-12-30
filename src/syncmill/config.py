@@ -201,7 +201,7 @@ class CheckConfig(BaseModel):
     # None: an agent other than the one that found the difference, in priority
     # order. A name here is used for every judgement.
     judge_agent: str | None = None
-    max_judged: int = Field(default=40, ge=1, le=400)
+    max_judged: int = Field(default=60, ge=1, le=400)
     # From this chance (per cent) that a later release would have to correct a
     # difference, it holds the release: the answer is then "breaks".
     hold_at: int = Field(default=20, ge=1, le=100)

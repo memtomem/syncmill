@@ -81,7 +81,7 @@ Mode = Literal["agents", "manual", "scanners"]
 EXIT_CODES = {"no_break_found": 0, "breaks": 1, "incomplete": 2}
 
 _DECIDE = "decide"  # the task that asks what would hold the release
-_MAX_DECIDED = 20  # differences weighed in it; one prompt has room for no more
+_MAX_DECIDED = 30  # differences weighed in it; one prompt has room for no more
 _HEAVY = (
     "old", "new", "tools", "optional", "work", "judge", "replay", "scan", ".work", "run",
 )
@@ -752,9 +752,8 @@ def _decide(
     not announce is on the list too, because users only read the announcement."""
     asked = [
         f for f in findings
-        if f.verdict.severity and (
-            f.verdict.judgement != "intended" or f.verdict.evidence == "new-tests"
-        )
+        if (f.verdict.severity if f.verdict.judgement != "intended"
+            else f.verdict.evidence == "new-tests")
     ]
     asked.sort(key=lambda f: (
         f.verdict.judgement != "accidental", -f.verdict.severity, -f.observation.probe.confidence,
