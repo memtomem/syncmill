@@ -90,11 +90,16 @@ prepare both versions        check_env.py       two environments, one set of dep
 
 ## Evidence
 
-The first sealed test is in
-[docs/review-evidence/2026-12-26-check](../review-evidence/2026-12-26-check/README.md):
-the known bug was in the report for 22 of 26 bad releases, but only 15 were stopped for
-it, and 13 of 20 releases without a known problem were let through. Do not tune on that
-set and then quote it.
+Two sealed tests, each on 46 PyPI releases nobody involved had seen:
+
+| | [First](../review-evidence/2026-12-26-check/README.md), severity rule | [Second](../review-evidence/2026-12-30-check/README.md), forecast at 35 % |
+|---|---|---|
+| Bad releases stopped for the known bug | 15 of 26 | 7 of 26 |
+| Releases without a known problem let through | 13 of 20 | 18 of 20 |
+| Reported breaks both reviewers called real | 38 of 51 | 19 of 19 |
+
+On the second set the severity rule would have given 13 of 26 and 7 of 20. Do not tune on
+either set and then quote it.
 
 ## Known limits
 

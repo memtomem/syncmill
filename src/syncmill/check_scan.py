@@ -2210,7 +2210,8 @@ def _edits(
             else:
                 continue
             kind = type(value).__name__
-            if isinstance(value, int) and not isinstance(value, bool):
+            # Above 2**53 a float is another number, and far above it there is none.
+            if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2**53:
                 yield from pack(module.changed(index, lambda n: ast.Constant(float(value))),
                                 "type", f"{float(value)} instead of {value}", 0.45)
             if isinstance(value, str) and re.search(r"^[\w./-]*[./][\w./-]+$", value):

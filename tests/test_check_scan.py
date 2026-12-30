@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -379,3 +380,14 @@ def test_a_test_directory_is_copied_once_however_many_files_it_has(make_pair, mo
     # Once with the whole source tree and once into the installed package.
     assert copies.count(inside) == 2
     assert sum((tree / name).is_file() for name in names) >= 5
+
+
+def test_a_huge_number_in_an_example_does_not_end_the_scan():
+    def kinds(number):
+        call = ast.parse(f"total([{number}])", mode="eval").body
+        example = check_scan._Example("toy.core:total", (), call, "tests")
+        return {row[0] for row in check_scan._edits(
+            example, {"str": [], "bytes": []}, {}, random.Random(1))}
+
+    assert "type" in kinds(3)  # 3.0 instead of 3
+    assert kinds(10 ** 400)
