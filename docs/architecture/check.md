@@ -99,16 +99,18 @@ prepare both versions        check_env.py       two environments, one set of dep
 
 ## Evidence
 
-Two sealed tests, each on 46 PyPI releases nobody involved had seen:
+Three sealed tests on PyPI releases nobody involved had seen:
 
-| | [First](../review-evidence/2026-12-26-check/README.md), severity rule | [Second](../review-evidence/2026-12-30-check/README.md), forecast at 35 % |
-|---|---|---|
-| Bad releases stopped for the known bug | 15 of 26 | 7 of 26 |
-| Releases without a known problem let through | 13 of 20 | 18 of 20 |
-| Reported breaks both reviewers called real | 38 of 51 | 19 of 19 |
+| | [First](../review-evidence/2026-12-26-check/README.md) | [Second](../review-evidence/2026-12-30-check/README.md) | [Third](../review-evidence/2026-12-30-check-3/README.md) |
+|---|---|---|---|
+| What decides | the judge's severity | forecast, 35 % | forecast, 20 %, and a second look |
+| Bad releases stopped for the known bug | 15 of 26 | 7 of 26 | 10 of 13 |
+| Releases without a known problem let through | 13 of 20 | 18 of 20 | 19 of 20 |
+| Reported breaks both reviewers called real | 38 of 51 | 19 of 19 | 21 of 25 |
 
-On the second set the severity rule would have given 13 of 26 and 7 of 20. Do not tune on
-either set and then quote it.
+The sets differ in difficulty, so compare rules on one set, not numbers across sets: on
+the third, the first rule gives 7 of 13 and 15 of 20, the second 6 of 13 and 20 of 20.
+Do not tune on any of them and then quote it.
 
 ## Known limits
 
