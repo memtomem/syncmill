@@ -234,7 +234,8 @@ def _save_prompt(root: Path, task_id: str, prompt: str) -> None:
     moved aside, so it can never be read as the answer to this one."""
     path = root / "tasks" / f"{task_id}.md"
     try:
-        same = path.read_text(encoding="utf-8") == prompt
+        with path.open(encoding="utf-8", newline="") as file:  # keeps a carriage return
+            same = file.read() == prompt
     except (OSError, ValueError):
         same = False
     if same:

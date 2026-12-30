@@ -381,6 +381,17 @@ def test_answers_written_by_hand_in_three_rounds(pair):
     assert replays == []  # nothing changed, so nothing is run again
 
 
+def test_an_answer_to_a_prompt_with_carriage_returns_is_kept(tmp_path):
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "answers").mkdir()
+    prompt = "Host: x\r\nA lone \r and a line\n"
+    check._save_prompt(tmp_path, "judge-01", prompt)
+    answer = tmp_path / "answers" / "judge-01.json"
+    answer.write_text("{}")
+    check._save_prompt(tmp_path, "judge-01", prompt)
+    assert answer.exists()
+
+
 def test_an_answer_to_another_prompt_is_never_reused(pair):
     by_hand = options(mode="manual")
     check.start(pair, by_hand, tools())
