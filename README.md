@@ -236,6 +236,11 @@ SYNCMILL_ROOMS__ENABLED=true uv run --project "$SYNCMILL_SRC" syncmill room prun
 # Point at another repo, override the per-agent timeout (seconds)
 uv run --project "$SYNCMILL_SRC" syncmill run "Fix the failing test" --repo /path/to/repo --timeout 600
 
+# What does a change break? Runs old and new code side by side in a sandbox
+uv run --project "$SYNCMILL_SRC" syncmill check change               # working tree against HEAD
+uv run --project "$SYNCMILL_SRC" syncmill check run <run-id>         # a retained run, before apply
+uv run --project "$SYNCMILL_SRC" syncmill check package pyyaml 6.0.3 6.0.4   # two PyPI releases
+
 # Inspect registered agents (priority order) and their settings
 uv run --project "$SYNCMILL_SRC" syncmill agents
 

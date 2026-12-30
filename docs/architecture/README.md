@@ -25,5 +25,6 @@ and `CLAUDE.md` win.
 | [tracer.md](tracer.md) | `tracer.py` — OTLP trace export |
 | [preflight.md](preflight.md) | `preflight.py` — toolgraph preflight (advisory and strict) |
 | [artifact-boundary.md](artifact-boundary.md) | The artifact filesystem boundary |
+| [check.md](check.md) | `check*.py` — comparing old and new code (`syncmill check`) |
 | [config.md](config.md) | `config.py` — sources, discovery, validation |
 | [worktrees.md](worktrees.md) | `worktree.py` — worktrees, sweeps, patch capture |
