@@ -795,7 +795,7 @@ def requirements_of_tests(source: Path, requires: Sequence[str]) -> list[str]:
 
 def _python_tests(source: Path) -> Iterator[Path]:
     for path in sorted(source.rglob("*.py")):
-        if kind_of(path.relative_to(source).as_posix()) == "test":
+        if path.is_file() and kind_of(path.relative_to(source).as_posix()) == "test":
             yield path
 
 

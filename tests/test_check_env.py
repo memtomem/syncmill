@@ -752,3 +752,10 @@ def test_setup_runs_in_the_sandbox_and_leaves_no_links(repo, uv, tmp_path):
 ])
 def test_where_authors_announce_changes(path, rank):
     assert check_env._news_rank(path) == rank
+
+
+def test_a_folder_named_like_a_test_file_is_not_read(tmp_path):
+    folder = tmp_path / "tests" / "snapshots" / "latex_test.py"
+    folder.mkdir(parents=True)
+    (tmp_path / "tests" / "test_a.py").write_text("")
+    assert list(check_env._python_tests(tmp_path)) == [tmp_path / "tests" / "test_a.py"]
