@@ -61,7 +61,7 @@ max_tasks = 8              # hunting prompts per check; each is one agent call
 max_parallel = 4           # agent calls at a time
 second_look = true         # one more hunting call for what the first ones missed
 max_judged = 40            # differences sent to the judge
-hold_at = 35               # chance (%) of needing a correction from which it is a break
+hold_at = 20               # chance (%) of needing a correction from which it is a break
 # judge_agent = "codex"    # default: another agent than the one that found it
 
 [workflow]

@@ -636,7 +636,9 @@ def _optional_text(pair: Pair) -> str:
         f"A script whose first line is exactly `{OPTIONAL_MARK.decode().strip()}` can import "
         f"them: {listed}. Use the line only when the script needs one of them. With it a "
         "script can also ask the type checker: `from mypy import api; "
-        "print(api.run(['--cache-dir=/dev/null', '-c', CODE])[0])`.\n"
+        "print(api.run(['--cache-dir=/dev/null', '-c', CODE])[0])`, or `python -m ty check "
+        "--python <sys.prefix> --output-format concise FILE` as a subprocess, which also checks "
+        "calls that mypy lets pass because of an untyped decorator.\n"
     )
 
 

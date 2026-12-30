@@ -204,7 +204,7 @@ class CheckConfig(BaseModel):
     max_judged: int = Field(default=40, ge=1, le=400)
     # From this chance (per cent) that a later release would have to correct a
     # difference, it holds the release: the answer is then "breaks".
-    hold_at: int = Field(default=35, ge=1, le=100)
+    hold_at: int = Field(default=20, ge=1, le=100)
     replay_runs: int = Field(default=3, ge=2, le=10)
     replay_jobs: int = Field(default=4, ge=1, le=64)
 

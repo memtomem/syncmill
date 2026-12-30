@@ -826,7 +826,7 @@ again here, in a sandbox without network and without your home directory, and on
 difference that shows up every time counts. A second judgement, by another agent when
 you have one, separates accidents from changes the author announced. A last question
 asks, for each difference, how likely it is that a later release has to correct it. From
-35% on it counts as a break (`hold_at` under `[check]`; lower is stricter).
+20% on it counts as a break (`hold_at` under `[check]`; lower is stricter).
 
 The report starts with the answer. For each break it gives the script and both outputs.
 Less likely ones are listed as smaller breaks and do not
@@ -846,7 +846,7 @@ tried; it is not a proof.
 - `--setup "CMD"` prepares an exported tree (`change` and `run`).
 - `--json`, `--output FILE` and `--keep` control the report and the check directory.
 
-A default check makes up to 8 hunting calls plus the judging calls and one deciding call; `[check]` in
+A default check makes up to 8 hunting calls, one more for what those missed, plus the judging calls and one deciding call; `[check]` in
 `syncmill.toml` sets the limits. It compares Python code. It needs
 [uv](https://docs.astral.sh/uv/) and, on Linux, bubblewrap (`apt install bubblewrap`).
 

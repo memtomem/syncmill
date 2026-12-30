@@ -60,6 +60,9 @@ _MAX_TREE_FILES = 100_000
 _MAX_DOWNLOAD = 500 * 2**20
 _MAX_ANNOUNCEMENT = 40_000
 _MAX_TOOLS = 80  # packages the old tests may add to an environment
+# Two, because they see different things: mypy takes a function behind an untyped
+# decorator for "anything", ty still checks the call.
+_CHECKERS = ("mypy", "ty")
 _MAX_OPTIONAL = 60  # packages in the directory of optional ones
 _MAX_DIFF_FILE = 2 * 2**20
 
@@ -1313,16 +1316,17 @@ def _install_optional(
             return None
         return {item: pin for item, pin in pins.items() if item not in present}
 
+    items = [*_CHECKERS, *wanted]
     with worker_pool(8) as pool:
-        found = list(pool.map(lock, enumerate(["mypy", *wanted])))
+        found = list(pool.map(lock, enumerate(items)))
     # The cheapest first, so that one big one does not cost the others.
     chosen: list[str] = []
     size: set[str] = set()
     left_out = []
-    order = sorted(range(1, len(found)), key=lambda i: len(found[i] or ()))
-    for index in [0, *order]:
-        pins = found[index]
-        item = ["mypy", *wanted][index]
+    first = len(_CHECKERS)
+    order = sorted(range(first, len(items)), key=lambda i: len(found[i] or ()))
+    for index in [*range(first), *order]:
+        pins, item = found[index], items[index]
         if pins is None or len(size | set(pins)) > _MAX_OPTIONAL:
             left_out.append(item)
             continue
@@ -1331,9 +1335,9 @@ def _install_optional(
     if left_out:
         notes.add(f"Optional packages that were not installed: {', '.join(left_out[:12])}.")
     target = resolver.root / "optional"
-    for items in (chosen, ["mypy"]):
+    for some in (chosen, ["mypy"]):
         try:
-            whole = _without(resolver.lock(items, "optional", prefer), present)
+            whole = _without(resolver.lock(some, "optional", prefer), present)
             resolver.install_into(whole, target)
         except CheckError as exc:
             notes.add(f"The optional packages could not be installed together ({exc}).")

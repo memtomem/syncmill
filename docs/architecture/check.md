@@ -13,6 +13,7 @@ record of what was tried.
 prepare both versions        check_env.py       two environments, one set of dependencies
   -> scanners                check_scan.py      no model
   -> hunting tasks           check_hunt.py      one prompt per part of the change
+  -> second look             check_hunt.py      one prompt for what the first ones missed
   -> replay every script     check_replay.py    both versions, sandboxed
   -> judge                   check_hunt.py      accidental / intended / unclear
   -> fold by cause           check.py
@@ -37,6 +38,13 @@ prepare both versions        check_env.py       two environments, one set of dep
   on the new one, every time, here.
 - **Absence is never proof.** The report says what was tried and what was not.
   No text says "safe" or "proved".
+- **The second look starts from the gaps.** `tasks/again.md` lists what the first
+  hunters found, covered and did not reach, and goes to an agent that did not write
+  those answers when there is one. It exists only once every first answer is in.
+- **Optional packages are opt-in per script.** `optional/` holds the package's optional
+  dependencies, mypy and ty, outside both environments. A script gets them only when its
+  first line is `# with: optional packages`, so a dependency the package forgot to
+  declare is still missed the way a user would miss it.
 - **The hunter does not judge.** Hunters report everything they saw; a separate
   prompt decides. In the first trial a hunter found a real regression and left it
   out as fallout of an announced change. The judge does not see the hunter's
@@ -48,7 +56,8 @@ prepare both versions        check_env.py       two environments, one set of dep
   whether it matters are two questions. The judge answers the first, item by item. The
   second, `tasks/decide.md`, puts the whole folded list to one reader who answers as the
   maintainer: how likely is it that a later release has to correct this? From `[check]
-  hold_at` per cent (35) on, it is a break. In the first sealed test one severity scale
+  hold_at` per cent (20) on, it is a break. It was 35 in the second sealed test, where
+  every reported break was real and too many real ones stayed below it. In the first sealed test one severity scale
   did both jobs, and a one-time code that worked twice came out as "rare". A plain
   "hold or not" was tried on those releases too and stopped half of the good ones; a
   number ranks them, and the cut-off can be chosen on data. The prompt gives the base

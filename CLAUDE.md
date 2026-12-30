@@ -228,7 +228,8 @@ Rules that must hold:
 Rules that must hold:
 
 - **A claim is never evidence; absence is never proof.** Agents and scanners only propose scripts. A finding is a script that works on old and differs on new on every replay. Reports say what was tried, never "safe".
-- **Hunting and judging are separate prompts.** Hunters report everything; the judge never sees their confidence. `intended` needs a quotation that a program finds, otherwise `unclear`. A third prompt (`tasks/decide.md`), asked once over the folded list, forecasts per item the chance that a later release has to correct it; it covers accidents, open differences and changes only the new tests show, never announced ones. Only a chance of `[check] hold_at` (35) or more gives exit code 1; every error is 2.
+- **Hunting and judging are separate prompts.** Hunters report everything; the judge never sees their confidence. `intended` needs a quotation that a program finds, otherwise `unclear`. A third prompt (`tasks/decide.md`), asked once over the folded list, forecasts per item the chance that a later release has to correct it; it covers accidents, open differences and changes only the new tests show, never announced ones. Only a chance of `[check] hold_at` (20) or more gives exit code 1; every error is 2.
+- **Second look.** `tasks/again.md` is written once every first answer is in and asks for what they missed. Optional dependencies, mypy and ty live in `optional/`, visible only to a script that starts with `# with: optional packages`.
 - **Strangers' code runs only through `check_sandbox`** (no network, no home, one writable directory), builds included; no sandbox, no check. The user's checkout is only read. Text from the compared code is fenced as data.
 - Tests are hermetic: fake agents and fake preparation; the sandbox tests use harmless local scripts.
 
